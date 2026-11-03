@@ -1,0 +1,395 @@
+# 14 · Logging, audit and alerting
+
+How TicketLab records what happened, for whom and with what result, without turning the logs into
+a second copy of personal data or a source of secrets. This file is the log inventory required by
+OWASP ASVS 5.0 requirement 16.1.1. Error responses and the exception model are in `15-errors.md`;
+the security controls that depend on this file are S-16, S-26, S-27 and, for identity fields, S-28 in
+`11-security.md`.
+
+## Standards and references
+
+TicketLab is an academic project with a simulated payment provider, so none of these regimes apply
+legally. They are used as reference models, and every rule below cites the one it comes from.
+
+| Reference | What TicketLab takes from it |
+| --- | --- |
+| OWASP ASVS 5.0, chapter V16 "Security Logging and Error Handling" (level 2) | Verification checklist: 16.1 inventory, 16.2 metadata, UTC time, common format, sensitive data rules, 16.3 security events, 16.4 log injection and protection, 16.5 error handling |
+| OWASP Top 10:2025 A09 "Security Logging and Alerting Failures" | Logging without alerting is of little value: every security event class has a metric and an alarm that emails the owner |
+| OWASP Top 10:2025 A10 "Mishandling of Exceptional Conditions" | Fail closed, never swallow errors, one last-resort handler per process (`15-errors.md`) |
+| OWASP Logging Cheat Sheet and Logging Vocabulary Cheat Sheet | What to log and what never to log; standard security event names (`authz_fail`, `excess_rate_limit_exceeded`, ...) |
+| NIST SP 800-92 (2006) and SP 800-92 Rev. 1 (initial public draft, 2023) | Log management planning: inventory, retention, protection, review |
+| ISO/IEC 27001:2022 Annex A 8.15 Logging, 8.16 Monitoring activities, 8.17 Clock synchronisation | Logs are produced, protected and analysed; clocks are synchronised |
+| PCI DSS v4.0.1 Requirement 10 | Reference for payment flows only (no card data exists here): 10.2.2 fields per event, 10.3 protection from modification, 10.5.1 retention, 10.6 time synchronisation |
+| GDPR (Regulation (EU) 2016/679) Art. 5(1)(c), 5(1)(e), 25 and 32; Argentina Ley 25.326 (arts. 4, 9 and 10) | Data minimisation, storage limitation, privacy by design, security and confidentiality of personal data held in logs |
+| RFC 5424 (syslog severities), RFC 3339 (timestamps) | Level names and their meaning; timestamp format |
+| CWE-117, CWE-532, CWE-778, CWE-223 | Log injection; sensitive data in logs; insufficient logging; omission of security-relevant information |
+
+## Log streams (inventory, ASVS 16.1.1)
+
+| Stream | Logger name | Produced by | Content | AWS destination | Local destination |
+| --- | --- | --- | --- | --- | --- |
+| Application | `ticketlab.<module>` | API, workers, Beat | Lifecycle, dependency health, task outcomes, unexpected errors | `/ticketlab/ec2/api`, `/ticketlab/ec2/worker`, `/ticketlab/ec2/beat` | Docker Desktop VM (`json-file`) |
+| Access | `ticketlab.access` | API middleware | One line per HTTP request | Same group as the API | Docker Desktop VM (`json-file`) |
+| Audit | `ticketlab.audit` | `AuditTrail` port (backend), audit helper (Lambdas) | Business and security actions with the fixed audit schema | Same group as the producer, filtered by `logger` | Docker Desktop VM (`json-file`) |
+| Lambda | `ticketlab.lambda.<name>` | Lambda handlers | Same schema as the backend, plus Lambda's own fields | `/aws/lambda/<function>` | Docker Desktop VM through the `api`/`worker` containers that import the handlers; pytest output in tests |
+| Infrastructure | RabbitMQ, Redis, PostgreSQL, MinIO, OpenSearch, DynamoDB Local | Containers | Server logs | `/ticketlab/ec2/rabbitmq`, `/ticketlab/ec2/redis` (PostgreSQL is RDS in AWS) | Docker Desktop VM (`json-file`) |
+| Edge | API Gateway access log | API Gateway | Request id, route, status, latency, integration and authorizer errors; never headers or the client IP | `/ticketlab/apigw/access` | — |
+| Database | RDS `log_statement=ddl` | RDS | Schema changes only (S-11) | RDS console logs | — |
+| Account | CloudTrail event history | AWS | Management events (who changed what in the AWS account) | CloudTrail event history: 90 days, no trail and no S3 bucket | — |
+
+Logs go only to the destinations in this table (ASVS 16.2.3). Nothing writes log files inside the
+repository, the container filesystem or any folder on the developer's Mac.
+
+CloudTrail event history covers only AWS account activity (console and API calls such as creating a
+security group or reading a secret). Application logs (API, workers, Lambdas, audit) live in
+CloudWatch Logs; CloudTrail never stores them.
+
+## Levels
+
+Levels follow RFC 5424 semantics. The rule that matters: **WARNING and above always mean "someone
+should look at this"**, so an ordinary client mistake is never an ERROR.
+
+| Level | Meaning in TicketLab | Examples |
+| --- | --- | --- |
+| DEBUG | Developer detail. Allowed only with `runtime=local`; `AwsInfrastructure` refuses to start with `log_level=DEBUG` (fail closed) | Lua script results, cache hits |
+| INFO | Normal operation, including every successful business action ("OK" logs) and expected client errors | `reservation.created`, `ticket.issued`, `http.request.completed` with 404 |
+| WARNING | Expected failure that can signal abuse or degradation; retries | `authz.denied`, `rate_limit.exceeded`, `webhook.signature_invalid`, `task.retry_scheduled` |
+| ERROR | Unexpected failure: unhandled exception, 5xx, task out of retries, dependency down | `error.unhandled`, `task.failed`, `dependency.unavailable` |
+| CRITICAL | An invariant is broken or the service cannot work safely | `invariant.violated` (capacity CHECK fired), `config.invalid`, `outbox.backlog_stale` |
+
+### The three outcome classes: info, OK and error
+
+Every audit and task line carries `outcome`, which is what the user-facing "info / OK / error"
+distinction maps to. Level and outcome are independent: a rejected webhook is `outcome=failure` at
+WARNING; a successful payment is `outcome=success` at INFO.
+
+| Outcome | Meaning | Level | Required for |
+| --- | --- | --- | --- |
+| `success` ("OK") | The action completed and changed state, or was a safe idempotent no-op | INFO | Every state change in the event catalogue below |
+| `failure` | The action was refused for a known reason (business rule, authorisation, validation, limit) | INFO or WARNING per the catalogue | Every refused security-relevant action (ASVS 16.3.2, 16.3.3) |
+| `error` | The action could not complete because something unexpected happened | ERROR or CRITICAL | Every unhandled exception and every exhausted retry (ASVS 16.3.4) |
+
+Informational lines without an action (startup, dependency recovered, relay batch) have no
+`outcome`.
+
+## Line schema
+
+One JSON object per line (ASVS 16.2.4). Keys are `snake_case`. Unknown keys are dropped in `aws` and
+fail the test suite (see Implementation).
+
+| Key | Always | Content |
+| --- | --- | --- |
+| `timestamp` | yes | RFC 3339 UTC with milliseconds and `Z`, from the application clock (ASVS 16.2.2) |
+| `level` | yes | `debug`, `info`, `warning`, `error`, `critical` |
+| `logger` | yes | `ticketlab.<module>`, `ticketlab.access`, `ticketlab.audit`, `ticketlab.lambda.<name>` |
+| `event` | yes | Constant event name from the catalogue; never built from data |
+| `service` | yes | `api`, `worker-default`, `worker-payments`, `worker-tickets`, `beat`, `lambda-checkin`, ... |
+| `env` | yes | `local` or `aws` |
+| `version` | yes | Git commit SHA baked into the image at build time |
+| `request_id` | when in a request | UUIDv7 generated by the API for each request; echoed in `X-Request-ID` and in problem details |
+| `correlation_id` | when known | The `request_id` that started the chain; carried into Celery headers, outbox rows and EventBridge events |
+| `edge_request_id` | when present | API Gateway `$context.requestId`, forwarded as `X-Apigw-Request-Id` (Day 9) to join edge and app logs |
+| `actor_type` | audit | `buyer`, `organizer`, `door_staff`, `admin`, `system`, `gateway`, `anonymous` |
+| `actor_id` | audit, when authenticated | `users.id` (UUIDv7) resolved from the token (F0 in `04-flows.md`); never the email and never the token's `sub` |
+| `subject_hash` | identity events, and `checkin` denials without a `door_access` item | `HMAC-SHA256(identity_pepper, "sub:" + iss + " " + sub)`, first 16 hex characters; lets an investigator match a line to `users.auth_issuer`/`auth_subject` without logging them |
+| `action`, `resource_type`, `resource_id`, `outcome`, `reason` | audit | What was attempted, on what, the result and a reason code from a fixed enum (never free text) |
+| `security_event` | security events | OWASP Logging Vocabulary name, for example `authz_fail` |
+| `ip_hash` | audit and access | `HMAC-SHA256(identity_pepper, "ip:" + client_ip)`, first 16 hex characters; the IP comes from `CloudFront-Viewer-Address` |
+| `http_method`, `route`, `status`, `duration_ms`, `response_bytes`, `user_agent` | access | `route` is the route template (`/api/v1/reservations/{id}`), never the raw path or query string; `user_agent` truncated to 200 characters |
+| `error_code`, `exc_type`, `exc_info` | errors | Problem `code` from `15-errors.md`; exception class name; stack trace only at ERROR and above |
+| `task_name`, `task_id`, `queue`, `attempt`, `max_retries`, `countdown_s` | workers | Celery metadata |
+| `dependency` | dependency events | `postgres`, `redis`, `rabbitmq`, `opensearch`, `dynamodb`, `s3`, `secrets_manager`, `eventbridge` |
+
+PCI DSS 10.2.2 coverage: user identification (`actor_id`), type of event (`event`, `action`), date
+and time (`timestamp`), success or failure (`outcome`), origination (`ip_hash`, `service`,
+`request_id`), affected resource (`resource_type`, `resource_id`).
+
+Example audit line (one line in the real output):
+
+```json
+{"timestamp": "2026-11-03T21:14:07.412Z", "level": "warning", "logger": "ticketlab.audit",
+ "event": "payment.mismatch", "service": "worker-payments", "env": "aws", "version": "3f2c9e1",
+ "correlation_id": "019a4b7e-6c1d-7f3a-9b2e-5d8c4a1f0e77", "actor_type": "gateway",
+ "action": "payment.process", "resource_type": "payment", "resource_id": "019a4b7e-71aa-7c02-8e1f-0b9d3c2a4e10",
+ "outcome": "failure", "reason": "amount_mismatch",
+ "task_name": "process_payment", "task_id": "c1f0...", "attempt": 1}
+```
+
+## Data classification for logs (ASVS 16.2.5, CWE-532, GDPR Art. 5(1)(c))
+
+The primary control is an allow-list of keys; pattern redaction is defence in depth.
+
+| Class | Items | Rule |
+| --- | --- | --- |
+| Never | `Authorization` header and every token (session JWT, ticket QR JWT, admission token, dev token, Turnstile token), `jti`, presigned URLs and POST policies, HMAC signatures and webhook bodies, `X-Origin-Verify`, secrets and DSNs, passwords, `raw_payload`, request and response bodies, query strings, emails, names, event titles, descriptions, search text and any other user-written text, exception messages from database drivers | Not logged in any form |
+| Only as a keyed hash | Client IP (`ip_hash`), JA4 fingerprint, email (as `identity_hash`, first 12 hex characters), `payment_fingerprint`, `Idempotency-Key`, the token's `iss` + `sub` (`subject_hash`) | HMAC with `identity_pepper` and a domain prefix (`ip:`, `ja4:`, `pf:`, `idem:`, `sub:`); never a plain SHA-256 of a low-entropy value |
+| Allowed | UUIDs of users, events, ticket types, reservations, payments, tickets (not `jti`); `provider_ref`; status values; quantities and `*_cents` amounts; route templates; error codes; task and queue names; `kid`; durations; counts | Logged as needed |
+
+Additional rules:
+
+- User-written text never enters a log line, because it may hold personal data and is the usual
+  vehicle for log injection.
+- Database driver errors (for example a unique violation) embed the offending values in their
+  message. Repositories translate them into domain exceptions (`15-errors.md`); the original
+  message is never logged at INFO or WARNING, and at ERROR it passes through the redaction
+  processor like any other text.
+- Logging `actor_id` is allowed: a pseudonymous id is needed to answer "who did this"
+  (ASVS 16.2.1, PCI DSS 10.2.2) and is not an email or a name. It is always `users.id`; the
+  identity provider's `sub` is an external identifier and appears only as `subject_hash` (S-28).
+
+## Log injection (ASVS 16.4.1, CWE-117)
+
+- Event names are constants from the catalogue (`LogEvent` and `AuditAction` enums); a guard test
+  rejects any logging call whose first argument is not a constant.
+- Values are passed as structured fields, never formatted into the message (`log.info("reservation.created", reservation_id=rid)`, never f-strings or `%` formatting).
+- The JSON renderer escapes control characters. The `sanitize` processor also replaces CR, LF and
+  other C0 control characters in every string value and truncates strings to 256 characters, so
+  the local console renderer is safe too. A full line stays below 16 KB (Docker splits longer lines).
+
+## Correlation
+
+1. A pure ASGI middleware, `RequestContextMiddleware`, is the outermost layer of the app. It
+   generates `request_id` (UUIDv7 through `new_id()`), binds it with
+   `structlog.contextvars.bind_contextvars`, and sets `X-Request-ID` on every response, including
+   errors and unknown routes. An incoming `X-Request-ID` is never trusted as `request_id`; an
+   incoming `X-Apigw-Request-Id` matching `^[A-Za-z0-9=-]{1,64}$` is logged as `edge_request_id`.
+2. The dependency chain (request id → origin → rate limit → authentication → role → ownership)
+   binds `actor_id` (`users.id`) and `actor_type` once the caller is resolved or provisioned (F0).
+   The `checkin` Lambda binds `actor_id` from the `staff_id` of the `door_access` item.
+3. Celery: a `before_task_publish` handler copies `correlation_id` into the message headers (never
+   into task arguments, which stay IDs only); `task_prerun` binds it together with `task_name`,
+   `task_id` and `attempt`; `task_postrun` clears the context.
+4. Outbox: `outbox_events.correlation_id` is written in the same transaction as the state change;
+   `relay_outbox` copies it into the EventBridge `Detail` (`03-domain.md`). Lambdas bind it from the
+   event; `checkin` uses the API Gateway `requestContext.requestId`.
+5. Beat-triggered work (relay, reconciliation, sweep) starts a new `correlation_id` per run; an
+   `expire_reservation` enqueued at reservation time keeps the reservation request's `correlation_id`.
+
+## Event catalogue
+
+Names are `<area>.<subject>_<verb>` or `<area>.<past_tense_verb>`, stable and in English. A new
+event is added here and to the enum in the same change. `sec` is the OWASP Logging Vocabulary name
+carried in `security_event`; TicketLab adopts the vocabulary's names but not its levels, so that
+WARNING keeps its meaning.
+
+### Application and system
+
+| Event | Level | Outcome | When |
+| --- | --- | --- | --- |
+| `app.started` (sec `sys_startup`) | INFO | — | Process ready; logs `service`, `env`, `version`, adapter family; never configuration values |
+| `app.stopped` (sec `sys_shutdown`) | INFO | — | Graceful shutdown |
+| `config.invalid` | CRITICAL | error | Missing or contradictory settings; the process exits (fail closed) |
+| `dependency.unavailable` | ERROR | error | A dependency times out or refuses connections; field `dependency` |
+| `dependency.recovered` | INFO | — | First success after `dependency.unavailable` |
+| `http.request.completed` | INFO | — | Access line for every request except `/api/v1/health*` |
+| `error.unhandled` | ERROR | error | Last-resort API handler; stack trace included (`15-errors.md`) |
+| `invariant.violated` | CRITICAL | error | A safety net fired: capacity CHECK, a terminal state changed, signing key missing |
+
+### Business actions (audit, `ticketlab.audit`)
+
+| Event | Level | Outcome | Flow and notes |
+| --- | --- | --- | --- |
+| `user.provisioned` (sec `user_created`) | INFO | success | First authenticated request of a new (`iss`, `sub`) (F0); `actor_id` is the new `users.id`, plus `subject_hash` |
+| `user.identity_conflict` | WARNING | failure | The token's email already belongs to another (`iss`, `sub`); accounts are never linked by email; `subject_hash` and `identity_hash`, never the email (S-28) |
+| `user.email_mismatch` | WARNING | failure | Known (`iss`, `sub`) whose token email differs from the stored one; the stored email and `identity_hash` are kept (S-28) |
+| `token.claims_added` | INFO | success | `pre_token` added `email` and `email_verified` to an access token; `trigger_source`, never the email |
+| `token.claims_missing` | WARNING | failure | `pre_token` found no verified email; the token is not issued (fail closed) |
+| `event.created`, `event.updated`, `ticket_type.created` | INFO | success | CU-02 |
+| `event.published` | INFO | success | CU-04 |
+| `event.publish_rejected` | INFO | failure | Not `DRAFT`, no ticket types or past `starts_at`; `reason` |
+| `poster.upload_requested` | INFO | success | Presigned POST issued (never the policy) |
+| `poster.stored` (sec `upload_stored`) | INFO | success | Magic bytes valid |
+| `poster.rejected` (sec `upload_validation`) | WARNING | failure | Not JPEG or PNG, or too large; object deleted (S-07) |
+| `door_staff.granted`, `door_staff.revoked` (sec `authz_change`) | INFO | success | CU-15; `resource_id` is the event id; the email is never logged |
+| `reservation.created` | INFO | success | F1; quantities and `total_cents` |
+| `reservation.replayed` | INFO | success | Same `Idempotency-Key` and same request: stored reservation returned |
+| `reservation.rejected` | INFO | failure | `stock_unavailable`, `reservation_already_active`, `ticket_limit_exceeded`, `event_not_on_sale`, `unknown_ticket_type` in `reason` |
+| `reservation.cancelled` | INFO | success | Buyer cancels; counts as an abandonment (S-23) |
+| `reservation.expired` | INFO | success | `expire_reservation` |
+| `reservation.confirmed` | INFO | success | `process_payment` |
+| `payment.checkout_started` | INFO | success | F2 step 1; `replayed=true` when the existing `PENDING` payment is returned |
+| `payment.webhook_accepted` | INFO | success | Signature valid, task enqueued |
+| `payment.approved`, `payment.rejected`, `payment.refunded` | INFO | success | Gateway outcome applied |
+| `payment.unknown` | WARNING | failure | `provider_ref` not found |
+| `payment.mismatch` | WARNING | failure | Approved amount or currency differs (S-03); the payment is refunded, so `payment.refunded` follows |
+| `payment.limit_exceeded` | WARNING | failure | Per payment method limit (S-22); the payment is refunded, so `payment.refunded` follows |
+| `ticket.issued` | INFO | success | PDF stored |
+| `ticket.download_url_issued` (sec `sensitive_read`) | INFO | success | CU-09; never the URL |
+| `checkin.accepted` | INFO | success | F4 |
+| `checkin.duplicate` | WARNING | failure | Second scan of the same ticket; can mean a copied QR |
+| `checkin.revoked` | WARNING | failure | Revoked ticket presented (iteration 2) |
+| `checkin.ticket_invalid` | WARNING | failure | Signature or claims invalid, or wrong event; `reason` |
+| `identity.rejected` | WARNING | failure | `pre_signup`: identity already registered or disposable domain; `reason`; never the email |
+| `identity.registered` | INFO | success | `post_confirmation` wrote the `identities` item after the email was verified; `identity_hash` only |
+| `identity.duplicate_confirmed` | WARNING | failure | `post_confirmation` found the identity already registered (race between two variants of one email); the API refuses the second account at provisioning |
+| `role.granted` (sec `privilege_permissions_changed`) | WARNING | success | `scripts/grant_organizer.py`; WARNING on purpose, privilege changes are always reviewed |
+
+### Security failures (audit)
+
+| Event | Level | Outcome | When |
+| --- | --- | --- | --- |
+| `auth.token_rejected` | INFO when `reason` is `missing` or `expired`; WARNING for `signature`, `algorithm`, `claims`, `token_use`, `email_claim`, `subject_format` | failure | `TokenVerifier` refused a token (ASVS 16.3.1). Login itself is Cognito's and is not logged by the API |
+| `authz.denied` (sec `authz_fail`) | WARNING | failure | Role missing, or the object exists and belongs to someone else (the client still gets 404); `checkin` without `door_access` (ASVS 16.3.2) |
+| `origin.rejected` | WARNING | failure | Missing or wrong `X-Origin-Verify` (S-01) |
+| `webhook.signature_invalid` | WARNING | failure | `reason` `stale` or `mismatch`; the client sees only `invalid_signature` (S-03) |
+| `rate_limit.exceeded` (sec `excess_rate_limit_exceeded`) | WARNING | failure | GCRA bucket full; field `bucket` = `identity` or `ip` (S-05) |
+| `abandonment.blocked` | WARNING | failure | S-23 penalty active |
+| `idempotency.key_reused` | WARNING | failure | Same key, different request (`15-errors.md`) |
+| `input.validation_failed` (sec `input_validation_fail`) | INFO | failure | 422; field names only, never values |
+| `admission.rejected`, `risk.scored`, `human_verification.failed` | WARNING (`risk.scored` INFO below threshold) | failure / success | Iteration 2 (S-21, S-24, S-25); signals as hashes |
+
+### Workers and events
+
+| Event | Level | Outcome | When |
+| --- | --- | --- | --- |
+| `task.succeeded` | INFO | success | Task finished and changed state; `duration_ms` |
+| `task.noop` | INFO | success | Idempotency guard: already processed, not `HELD`, not `PENDING_PDF` |
+| `task.retry_scheduled` | WARNING | failure | Transient error; `attempt`, `countdown_s`, `exc_type` |
+| `task.failed` | ERROR | error | Out of retries or non-retryable unexpected error; message dead-lettered (`05-async.md`) |
+| `outbox.relayed` | INFO | success | Only when the batch was not empty; `count` |
+| `outbox.publish_failed` | ERROR | error | `attempts` increased |
+| `outbox.backlog_stale` | CRITICAL | error | Oldest unpublished row older than 5 minutes |
+| `stock.drift_corrected` | WARNING | success | `reconcile_stock` found Redis different from PostgreSQL; `ticket_type_id`, `delta` |
+| `reservation.sweep_enqueued` | INFO | success | `sweep_expired_reservations` found overdue `HELD` rows; `count` (only when not zero). A non-zero count means countdown messages are being lost or delayed |
+| `event.schema_invalid` | WARNING | failure | Lambda received an event with the wrong `source` or detail schema (S-13) |
+| `notification.stored`, `notification.duplicate` | INFO | success | `notifications` Lambda |
+| `search.indexed`, `search.version_conflict` | INFO | success | `search_indexer`; a version conflict is success (S-13) |
+
+## Implementation
+
+### Backend (API, workers, Beat)
+
+- Library: `structlog` on top of the standard `logging` module (floor in `13-runtime.md`; decision
+  in ADR 0009). Configuration lives in `app/infrastructure/logging/` and runs once: in the FastAPI
+  app factory and in Celery's `setup_logging` signal, with `worker_hijack_root_logger=False`.
+- Processor chain, in order: `merge_contextvars` → `add_log_level` → `TimeStamper(fmt="iso", utc=True)`
+  → `add_service_fields` → `filter_allowed_keys` → `redact` → `sanitize` → `format_exc_info` (ERROR and
+  above only) → `JSONRenderer` (`aws`, forced) or `ConsoleRenderer` (`local`, default).
+- `structlog.stdlib.ProcessorFormatter` routes third-party loggers through the same chain, so uvicorn,
+  Celery, SQLAlchemy and botocore lines are redacted and rendered as JSON too.
+- Third-party levels: `uvicorn.access` disabled (replaced by `ticketlab.access`); `sqlalchemy.engine`
+  WARNING (INFO prints SQL with parameters; `echo=True` is forbidden); `botocore`, `boto3`, `urllib3`,
+  `httpx`, `kombu` WARNING (their DEBUG and INFO lines can contain signed URLs or headers); `celery` INFO.
+- `filter_allowed_keys` keeps only keys from the schema above and the per-event fields declared in
+  `app/infrastructure/logging/events.py`. In `aws` an unknown key is dropped; with
+  `settings.log_strict=True` (always on in tests) it raises.
+- `redact` replaces, in every string value including stack traces: JWTs (`eyJ...`), `Bearer ` values,
+  emails, `X-Amz-Signature`/`X-Amz-Credential` query parameters, `sha256=<hex>` signatures and the
+  current `X-Origin-Verify` values, with `[REDACTED:<kind>]`.
+- Audit goes through the `AuditTrail` port (`app/ports/audit.py`) with one method,
+  `record(event: AuditEvent) -> None`. `AuditEvent` and the `AuditAction`, `ActorType`, `Outcome`
+  enums live in `app/domain/audit.py`. `StructlogAuditTrail` writes to `ticketlab.audit`;
+  `InMemoryAuditTrail` in `tests/fakes/` lets tests assert audit events. Services receive the port
+  by injection, like any other port.
+- Diagnostic logging: modules use `log = structlog.get_logger(__name__)` at module level. This is
+  the one allowed module-level object: a stateless proxy, not a dependency. `app/domain/` never logs;
+  it raises.
+- Log once, where the outcome is decided: either handle and log, or raise. Never log and re-raise.
+  `log.exception` appears only in the last-resort handlers (API, Celery `task_failure`, Lambda wrapper).
+- Logging must never break a request: a failing processor falls back to a minimal line
+  (`timestamp`, `level`, `event`, `request_id`) and never raises into application code.
+- Settings (`pydantic-settings`): `log_level` (default `INFO`), `log_format` (`console` or `json`),
+  `log_strict`, `service_name`, `app_version`. `AwsInfrastructure` fails at startup if `log_level`
+  is `DEBUG` or `log_format` is not `json`.
+
+### Lambdas
+
+- No logging dependency: the SAM template sets `LoggingConfig: {LogFormat: JSON, ApplicationLogLevel: INFO, SystemLogLevel: WARN}`
+  on every function, and handlers use the standard `logging` module with `extra={...}`; Lambda emits
+  `timestamp`, `level`, `message`, `logger`, `requestId` and the `extra` keys as one JSON object.
+  Do not call `setLevel` in code: it overrides `ApplicationLogLevel`.
+- Each function keeps a small `_logging.py` with the same allow-list, `redact` and `sanitize` rules
+  as the backend (Lambdas never import `backend/`); a shared set of test vectors in
+  `lambdas/tests_shared/log_vectors.json` keeps both implementations identical.
+- Each handler is wrapped by a last-resort decorator that logs `error.unhandled` with the stack and
+  returns a generic response (`15-errors.md`).
+- Identity in Lambda logs: `checkin` logs `actor_id` from the `door_access` item's `staff_id`, and
+  only `subject_hash` when no item exists; `pre_signup` and `post_confirmation` log only `identity_hash`; `pre_token` logs no
+  identifier at all (its role cannot read `identity_pepper`), only `trigger_source` and the outcome.
+
+## Destinations, retention and protection (ASVS 16.4.2, 16.4.3; ISO 8.15; PCI DSS 10.3)
+
+- Local (decision of 2026-10-23): logs live only inside the Docker Desktop virtual machine. Containers
+  write to stdout and `infra/compose.local.yml` sets the `json-file` driver with `max-size: 10m` and
+  `max-file: 3` on every service (at most about 30 MB per container). Read them with
+  `docker compose -f infra/compose.local.yml logs [-f] [service]`. They are deleted when a container
+  is removed or recreated (`docker compose down`, `up --build`); that is intended, since local logs are
+  for development only. No log files, log folders or volumes for logs on the Mac, and no Makefile
+  target that exports them.
+- AWS, EC2: `infra/compose.aws.yml` uses Docker's `awslogs` driver per service with
+  `awslogs-region=us-east-1`, `awslogs-group` from the inventory, `mode=non-blocking` and
+  `max-buffer-size=4m`, so a CloudWatch slowdown never blocks the API (lines may be dropped instead;
+  accepted risk in `11-security.md`). Log groups are created beforehand by `/aws-provision` with
+  their retention set, so the instance role never needs `logs:CreateLogGroup`.
+- AWS, IAM: `ticketlab-ec2` may only `logs:CreateLogStream` and `logs:PutLogEvents` on
+  `/ticketlab/ec2/*`. No role used by the application can read, change retention or delete logs, so a
+  compromised instance cannot erase its trail (PCI DSS 10.3.2). The developer reads logs through the
+  `ticketlab-dev` IAM user.
+- Retention: 14 days on every CloudWatch log group (`08-aws.md`), set explicitly; "Never expire" is
+  not allowed. Lambda log groups are declared in the SAM template with that retention, because a log
+  group that Lambda creates on its own never expires. CloudWatch's free allowance (5 GB per month)
+  is shared by ingestion, stored logs and Logs Insights scans, so longer retention eats into it;
+  scope every Logs Insights query to a short time range.
+- Account audit: CloudTrail event history (90 days, free, read-only, no trail and no S3 bucket,
+  decision of 2026-10-23). It cannot be modified or deleted by any role of the application.
+- The production reference is at least 12 months with 3 months searchable (PCI DSS 10.5.1). It
+  cannot be met on the Free plan, which lasts at most six months before the account closes; the
+  shorter periods are accepted risks in `11-security.md`.
+- Encryption at rest: CloudWatch Logs default encryption; no customer-managed KMS key (cost).
+- Time (ASVS 16.2.2, ISO 8.17, PCI DSS 10.6): all timestamps are generated in UTC by the
+  application; EC2 uses the Amazon Time Sync Service configured by default on Amazon Linux 2023
+  (verify with `chronyc sources` on Day 9); Lambda and managed services keep their own clocks.
+
+## Alerting (OWASP Top 10:2025 A09; ISO 8.16)
+
+CloudWatch metric filters on the JSON fields feed alarms, and every alarm notifies the SNS topic
+`ticketlab-alerts` (email). Each alarm is reviewed by `aws-cost-guard-agent` and created through
+`/aws-provision`.
+
+| Alarm | Source | Threshold |
+| --- | --- | --- |
+| `ticketlab-sqs-dlq` | Metric math: sum of SQS `ApproximateNumberOfMessagesVisible` on `ticketlab-notifications-dlq` and `ticketlab-indexer-dlq` (two alarm metrics) | > 0 |
+| `ticketlab-api-5xx` | API Gateway `5xx` metric | > 0 in 5 minutes |
+| `ticketlab-critical-events` | Custom metric `TicketLab/CriticalEvents`, fed by the filter `{ $.level = "critical" }` on each `/ticketlab/ec2/*` and `/aws/lambda/*` group (several filters, one metric) | ≥ 1 in 5 minutes |
+| `ticketlab-task-dead-lettered` | Custom metric `TicketLab/TaskFailed`, filter `{ $.event = "task.failed" }` on `/ticketlab/ec2/worker` | ≥ 1 in 5 minutes |
+| `ticketlab-security-burst` | Custom metric `TicketLab/SecurityEvents`, filter `{ $.security_event = "authz_fail" \|\| $.security_event = "excess_rate_limit_exceeded" \|\| $.event = "origin.rejected" \|\| $.event = "webhook.signature_invalid" }` on `/ticketlab/ec2/api` and `/aws/lambda/checkin` | ≥ 20 in 5 minutes |
+| `ticketlab-lambda-errors` | Lambda `Errors` metric for the whole account (no `FunctionName` dimension): one alarm for every function | ≥ 1 in 5 minutes |
+
+Free plan budget (checked 2026-10-23 on the CloudWatch and SNS pricing pages): 6 standard alarms (7
+alarm metrics, because the DLQ alarm reads two queues) and 3 custom metrics, inside CloudWatch's free
+10 alarm metrics and 10 custom metrics per month; SNS
+email delivery is inside its free 1,000 emails per month. A new alarm or metric must keep both
+counts at 10 or fewer, or be approved by the user after `aws-cost-guard-agent` reviews it.
+
+SNS topic `ticketlab-alerts`:
+
+- One email subscription (the owner's address, confirmed from the email AWS sends); no SMS, HTTP or
+  mobile push subscriptions.
+- Topic policy: only `cloudwatch.amazonaws.com` may `sns:Publish`, with condition
+  `aws:SourceAccount = <account id>`; deny any request without TLS (`aws:SecureTransport = false`).
+- No server-side encryption: CloudWatch alarms cannot publish to a topic encrypted with the
+  AWS-managed SNS key, and a customer-managed KMS key has a monthly cost. Notifications carry only
+  the alarm name, state and metric, never log content (accepted risk in `11-security.md`).
+- Alarm actions on `ALARM` and `OK`, so the owner also learns when the problem clears.
+
+Locally there is no alerting; `docker compose logs -f api worker-payments | grep -E '"level": "(warning|error|critical)"'`
+is the manual equivalent.
+
+## Tests
+
+Logging is tested like any other behaviour. Tests live in `backend/tests/logging/`, carry
+`@pytest.mark.logging` (registered in `pyproject.toml`) and are protected like `tests/security/`.
+
+| File | Asserts |
+| --- | --- |
+| `test_redaction.py` | Every vector in `log_vectors.json` (JWT, `Bearer`, email, presigned URL, signature, origin secret) is absent from rendered output, including inside an exception message |
+| `test_allowed_keys.py` | An unknown key raises with `log_strict=True` and is dropped with `log_strict=False` |
+| `test_event_names.py` | AST scan of `app/`: the first argument of every logger call is a `LogEvent` or `AuditAction` member; no f-strings or `%` formatting in logger calls |
+| `test_access_log.py` | One `http.request.completed` per request with the route template, no query string, `X-Request-ID` echoed, health checks excluded |
+| `test_log_injection.py` | A `User-Agent` with CR, LF and ANSI escapes produces one line with the characters escaped |
+| `test_correlation.py` | A reservation request's `request_id` appears as `correlation_id` in the `expire_reservation` task log and in the outbox row |
+| `test_levels.py` | A 404 logs no WARNING or ERROR; a forced exception logs exactly one `error.unhandled` at ERROR |
+| Flow tests | Each flow in `04-flows.md` asserts its audit events through `InMemoryAuditTrail` (for example, the Tampered webhook scenario asserts `payment.mismatch` and `webhook.signature_invalid`) |
+
+Static checks in `ruff`: `G` (flake8-logging-format), `LOG` (flake8-logging), `T20` (no `print`),
+`BLE` (no blind `except`), `S110` and `S112` (no `try`/`except`/`pass`), `TRY400` and `TRY401`.

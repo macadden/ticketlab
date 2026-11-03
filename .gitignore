@@ -1,0 +1,43 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Node
+node_modules/
+dist/
+coverage/
+
+# Env and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Playwright (e2e) and Playwright CLI working files
+test-results/
+playwright-report/
+.playwright-cli/
+
+# AWS SAM
+.aws-sam/
+
+# Claude Code personal files
+CLAUDE.local.md
+.claude/settings.local.json
+
+# Impeccable (global design skill) local files
+.impeccable/review/
+.impeccable/live/
+.impeccable/config.local.json
+
+# OS / editors
+.DS_Store
+.idea/
+.vscode/

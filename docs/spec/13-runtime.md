@@ -1,0 +1,109 @@
+# 13 · Runtime and dependency watch
+
+TicketLab runs on Python 3.14. This file records why, the known risks of that choice, the rules
+and tests that keep them under control, and how dependencies and vulnerabilities are watched.
+Facts below were checked on 2026-10-23; re-check them in every watch run instead of trusting them.
+
+## Pinned runtime
+
+| Where | Value |
+| --- | --- |
+| Backend, Celery workers, Beat | CPython 3.14 (`backend/.python-version`, `requires-python = ">=3.14,<3.15"`) |
+| Docker base images | `python:3.14.<patch>-slim-<debian release>`, full tag pinned, never `latest` or a bare `3.14` |
+| Lambdas | `python3.14` runtime, `arm64`, Amazon Linux 2023 |
+| SAM build image | `public.ecr.aws/sam/build-python3.14` |
+
+Support windows: CPython 3.14 gets bugfix releases until 2027-10 and security fixes until 2030-10;
+3.13 has been security-only since 2026-10. Lambda `python3.14` deprecation is scheduled for
+2029-06-30. Sources: <https://devguide.python.org/versions/>,
+<https://docs.aws.amazon.com/lambda/latest/dg/lambda-python.html>.
+
+Do not move to 3.15 until Celery declares support for it and the Lambda runtime and SAM build
+image exist; record the move in an ADR.
+
+## Version floors
+
+| Package | Floor | Reason |
+| --- | --- | --- |
+| `celery` | 5.6.3 | 5.6.0 has initial 3.14 support; 5.6.3 fixes a `NameError` with `TYPE_CHECKING` annotations under PEP 649. Move to 5.7 once it is final (it adds the 3.14 classifier) |
+| `pydantic` | 2.12 | First release with 3.14 support; Pydantic V1 does not work on 3.14 |
+| `asyncpg` | 0.31 | First release with 3.14 support |
+| `structlog` | 26.1.0 | Logging library (`14-logging.md`, ADR 0009); 26.1.0 lists Python 3.14 in its classifiers (checked 2026-10-23 on PyPI) |
+| Any other package | a release with cp314 wheels, or pure Python with 3.14 in its classifiers or CI | Avoid source builds and untested combinations |
+
+## Risk register
+
+| ID | Risk | Rule (where it is enforced) | Guard | Revisit when |
+| --- | --- | --- | --- | --- |
+| R-01 | Celery has only initial 3.14 support; the stable line does not list 3.14 in its classifiers | Floor 5.6.3; tasks at module level with runtime-importable annotations (`rules/backend.md`, `celery-task` skill) | `tests/runtime/test_celery_runtime.py`; scenario tests Expiry and Worker crash | Celery 5.7.0 final is published, or any Celery release notes mention 3.14 |
+| R-02 | Pydantic has limited support for complex deferred annotations (models in functions, nested scopes) | Models at module level (`rules/backend.md`, `rules/lambdas.md`, `backend-endpoint` skill) | `tests/runtime/test_models_runtime.py` | Pydantic closes issue #12080 or a release note changes 3.14 support |
+| R-03 | PEP 649 changes how FastAPI, Pydantic, SQLAlchemy and Celery read annotations | No `from __future__ import annotations`; no `TYPE_CHECKING`-only types in runtime annotations; floors above | `tests/runtime/test_annotations_runtime.py` | Any upgrade of those four libraries |
+| R-04 | `python3.14` Lambda cold starts could be slower than on earlier runtimes | Measure the `Init Duration` after the first deploy and record it in `infra/README.md` (`rules/lambdas.md`) | Manual measurement during `/aws-provision` | A function's `Init Duration` exceeds 1 s, or the checkin p95 latency degrades |
+| R-05 | On Linux, `ProcessPoolExecutor` now defaults to `forkserver`, so parent globals are not inherited | No process pools in `app/` or `lambdas/`; if needed, explicit `mp_context` plus an ADR (`rules/backend.md`) | `tests/runtime/test_no_process_pools.py` | Someone needs CPU parallelism outside Celery |
+| R-06 | A dependency or the interpreter gets a published vulnerability | Watch procedure below; fixes reported before they are applied | `pip-audit`, `npm audit`, Dependabot alerts, scheduled CI | Every watch run |
+
+## Guard tests
+
+They live in `backend/tests/runtime/`, carry `@pytest.mark.runtime` (registered in
+`pyproject.toml`), run in CI and are protected like `tests/security/`: repair the code, never the
+assertion. Create each one as soon as the code it guards exists (the first two on Day 1).
+
+| File | Asserts |
+| --- | --- |
+| `test_interpreter.py` | `sys.version_info[:2] == (3, 14)` and the installed versions of the packages in the floors table are at or above their floor |
+| `test_ids.py` | `new_id()` returns `uuid.UUID` with `version == 7`; consecutive ids sort in creation order |
+| `test_annotations_runtime.py` | No module under `app/` contains `from __future__ import annotations`; `typing.get_type_hints` succeeds for every FastAPI route endpoint and dependency; `sqlalchemy.orm.configure_mappers()` succeeds |
+| `test_models_runtime.py` | Every `BaseModel` subclass in `app/` (and in each Lambda) is complete (`__pydantic_complete__`) and its JSON schema builds; an AST scan finds no `BaseModel` or ORM class defined inside a function |
+| `test_celery_runtime.py` | Every task in `05-async.md` is registered with its queue; `inspect.signature` and `typing.get_type_hints` work for each task function; in integration (testcontainers RabbitMQ), a real worker runs `expire_reservation` for an unknown reservation id and finishes as a no-op |
+| `test_no_process_pools.py` | An AST scan of `app/` and `lambdas/` finds no `ProcessPoolExecutor`, `multiprocessing.Pool` or `set_start_method` without an explicit `mp_context` |
+
+## Watch procedure
+
+Run `/runtime-watch` (it delegates to `runtime-watch-agent`, which is read-only):
+
+- on Day 1, once `uv.lock` exists;
+- after every `uv add`, `uv remove`, `uv lock --upgrade` or `npm install`;
+- before every `/release-and-push`;
+- at least every 14 days while the project is active.
+
+The run checks:
+
+1. The interpreter: latest 3.14.x on python.org, whether the pinned patch is behind it, and any CPython security release since the last run.
+2. The "Revisit when" column of the risk register: Celery 5.7 status, Pydantic 3.14 notes, the Lambda deprecation table, and whether the SAM build image still exists.
+3. Vulnerabilities: `cd backend && uv run pip-audit`, `uv run pip-audit -r ../lambdas/<name>/requirements.txt` for each Lambda, and `cd frontend && npm audit --omit=dev` (skipped, with a note, while `frontend/package-lock.json` does not exist).
+4. Drift: `cd backend && uv tree --outdated --depth 1` and `cd frontend && npm outdated`; any package below a floor is a finding.
+5. Guard tests: `cd backend && uv run pytest -q -m runtime`.
+
+## Handling a finding
+
+The watch never changes code, locks or configuration. It reports, suggests, and waits for the user.
+
+| Severity | Examples | Response |
+| --- | --- | --- |
+| Critical | Exploitable CVE in a package reachable from the API, Lambdas or workers; CPython security release for a flaw the project uses | Tell the user at once; suggest the smallest fixed version; stop other work until the user decides |
+| High | CVE with a fix in a direct dependency; a guard test failing | Report in the same session with the suggested fix |
+| Medium | Package below a floor; Celery 5.7 final available; pinned CPython patch behind | Report and propose the upgrade for the next working day |
+| Low | Outdated but supported package; documentation drift in this file | List it |
+
+Every suggested fix must:
+
+- keep business flows, business rules, API contracts, the domain model and every S-xx control unchanged;
+- prefer the smallest version change that fixes the issue (patch before minor, minor before major);
+- name the files that would change (`pyproject.toml`, `uv.lock` through `uv add`, `requirements.txt`, Dockerfile tag, SAM template) and the commands to validate it (`check all`, `-m runtime`, `-m scenario`);
+- if the only fix changes behaviour or a public interface, say so plainly, propose an ADR, and never apply it without the user's explicit agreement;
+- if no fix exists yet, propose a mitigation (disable the affected feature flag, restrict the input) and the date to re-check.
+
+## Notifications outside Claude Code sessions
+
+Configured on Day 1 together with CI, so GitHub notifies the owner by email even when no session is open:
+
+- `.github/dependabot.yml` for `uv` (`/backend`), `pip` (each `/lambdas/<name>`), `npm` (`/frontend`, added on Day 6 once `frontend/package-lock.json` exists), `docker` (`/infra`) and `github-actions`, with Dependabot alerts and security updates enabled in the repository settings. Dependabot pull requests are suggestions: they are merged only after `check all` and the runtime and scenario tests pass.
+- `.github/workflows/runtime-watch.yml` scheduled weekly (and on `workflow_dispatch`) running `pip-audit`, `npm audit --omit=dev` and `pytest -m runtime`; a failure emails the owner. The `npm audit` step runs only when `frontend/package-lock.json` exists (the frontend starts on Day 6), and the same condition applies to it in the CI workflow.
+
+## Watch log
+
+Append one row per `/runtime-watch` run; never rewrite earlier rows.
+
+| Date (UTC) | CPython | Celery | Findings (critical / high / medium / low) | Follow-up |
+| --- | --- | --- | --- | --- |
+| 2026-10-23 | 3.14.9 latest; 3.13 security-only | 5.6.3 stable, 5.7.0rc1 | Initial assessment: R-01..R-05 recorded, no code yet | Create guard tests and CI on Day 1 |

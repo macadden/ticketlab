@@ -1,0 +1,92 @@
+---
+paths:
+  - "backend/**"
+---
+
+# Backend rules (FastAPI + Celery)
+
+Spec: `docs/spec/02-architecture.md`, `03-domain.md`, `04-flows.md`, `05-async.md`, `06-api.md`, `10-design.md`, `11-security.md`, `12-bot-defense.md`.
+
+## Environment
+
+- Python 3.14, pinned in `backend/.python-version`; `requires-python = ">=3.14,<3.15"` in `pyproject.toml`.
+- `uv` owns the virtual environment (`backend/.venv`). Bootstrap with `cd backend && uv sync`.
+- Add dependencies with `uv add` / `uv add --dev`; never edit `uv.lock` by hand, never use pip.
+- Run tools through `uv run` (`uv run fastapi dev app/main.py`, `uv run pytest`, `uv run celery -A app.worker.celery_app worker -Q default`).
+- Docker images install dependencies with `uv sync --frozen --no-dev` from the committed lock file.
+
+## Python 3.14 compatibility (risk register in `docs/spec/13-runtime.md`)
+
+- Version floors: `celery>=5.6.3`, `pydantic>=2.12`, `asyncpg>=0.31`. Never pin FastAPI, Pydantic, SQLAlchemy, Celery or kombu to a release older than the floor or one whose wheels or classifiers predate 3.14 (R-01, R-03).
+- Annotations are evaluated lazily (PEP 649). Do not add `from __future__ import annotations`. Any type used in a Pydantic model, a FastAPI signature, a SQLAlchemy `Mapped[...]` or a Celery task signature must be importable at runtime, never only under `if TYPE_CHECKING:` (R-01, R-03).
+- Pydantic models, ORM models and Celery tasks are defined at module level, never inside functions, closures or other classes (R-02).
+- Do not use `ProcessPoolExecutor` or `multiprocessing` in `app/`; if one is ever needed, pass an explicit `mp_context` and record why in an ADR. Celery's prefork pool (billiard) is the only process pool (R-05).
+- Guard tests live in `tests/runtime/`, carry `@pytest.mark.runtime` and are protected like the security tests.
+
+## Identifiers
+
+- Every primary key, `users.id` included, is a UUIDv7 created in the application by `app/domain/ids.py::new_id()`, which wraps the standard library `uuid.uuid7()`. Never call `uuid4()` or `uuid7()` directly elsewhere, and never add a third-party UUID library.
+- The token's `iss` and `sub` live only in `users.auth_issuer` and `users.auth_subject` (opaque, case-sensitive text, unique together, at most 255 characters). Never parse them as UUIDs, never use them as keys or foreign keys, never return them in responses, never log them in clear (`subject_hash` only), and never link two accounts by email (S-28, ADR 0010).
+- `get_current_user` turns the `Principal` from `TokenVerifier` into the caller's `users.id` (resolve, or provision on first sight, as in F0 of `docs/spec/04-flows.md`); services, repositories, tasks, outbox payloads, Redis keys and DynamoDB `notifications` only ever see `users.id`. The one exception is `door_access`, whose sort key is the staff member's `auth_subject` because the `checkin` Lambda only sees the token.
+- Locally, `app/adapters/local/dev_tokens.py::dev_subject(email)` returns `str(uuid.uuid5(DEV_SUBJECT_NAMESPACE, email))` with the email lower-cased and NFC-normalised (not the S-22 canonical form); it is the only `uuid5` call in the repository and `AwsInfrastructure` never imports it (`06-api.md`).
+- IDs are typed `uuid.UUID` in entities, schemas, path parameters and task arguments; never `int` or `str`. No autoincrement columns and no server-side defaults for primary keys.
+- An ID is not a secret and never authorises anything: UUIDv7 embeds its creation time and can leak through logs or shared links. Ownership or assignment is always checked.
+
+## Layout and layering
+
+- `app/api/v1/` routers → `app/services/` use cases → `app/domain/` entities and rules.
+- `app/ports/` defines `typing.Protocol` interfaces; `app/adapters/local/` and `app/adapters/aws/` implement them; `app/infrastructure/` holds ORM models, Alembic, the Redis client and settings.
+- Routers stay thin: parse input, call one service, map the result to a response schema. No business logic and no SQL in routers.
+- Domain entities are plain dataclasses whose methods enforce rules (`Reservation.confirm()`, `Reservation.expire()`) through a transitions table. They raise domain exceptions that declare `code` and `http_status`; `app/api/errors.py` has one generic handler (no `if/elif`).
+- Repositories map ORM rows to entities explicitly; the domain never imports SQLAlchemy.
+- Composition root: `app/infrastructure/container.py` with `LocalInfrastructure` and `AwsInfrastructure` (Abstract Factory). Resources are created in the FastAPI `lifespan` and injected with `Depends`; no module-level singletons.
+- Ports are per consumer (`EventReader`, `EventSearch`, `NotificationReader`, `DoorAccessRegistry`); do not merge read and write sides that live in different processes.
+
+## FastAPI conventions
+
+- Every route declares `response_model` and explicit status codes. Request and response schemas live in `app/api/v1/schemas/`, one model per operation; request models use `ConfigDict(extra="forbid")` and bounded fields; never expose ORM models.
+- Dependencies live in `app/api/deps.py`: `get_session`, `get_current_user` (returns the resolved user, never the raw token claims), `require_role(...)` (reads `groups` from the `Principal`), `rate_limit(...)` and adapter providers.
+- Errors follow `docs/spec/15-errors.md` (specific `TicketLabError` subclasses, problem details, fail closed) and logging follows `14-logging.md`; both are summarised in `.claude/rules/logging-and-errors.md`. Never ad-hoc error dicts or `HTTPException` with free text.
+- Request bodies over 64 KB answer 413 `payload_too_large`; bodies other than `application/json` answer 415.
+- `POST /api/v1/reservations` requires the `Idempotency-Key` header; a missing key is a 400.
+- Webhooks verify timestamp (±300 s) and HMAC over `timestamp.raw_body` against the active secrets before parsing the body, then answer 202. `process_payment` checks amount and currency (S-03).
+- `RequestContextMiddleware` (pure ASGI, outermost) sets the request id and writes the access log. Dependency order on every route: request id → `X-Origin-Verify` (aws) → rate limit → authentication → role → ownership. Reservation routes add `AbandonmentGuard` in the MVP; iteration 2 adds `AccountAgeGuard → AdmissionGuard → RiskGuard` on queue and reservation routes.
+- Rate limits use the GCRA Lua script with independent buckets per identity and per IP; never a combined key.
+- Limits and Redis keys use `identity_hash`, not `user_id`.
+- `AwsInfrastructure` sets `docs_url=None`, `openapi_url=None` and never mounts dev routes (`/auth/dev-token`, `/dev/checkin`) or the local Lambda runner; the fake gateway is mounted only when `fake_gateway_enabled` (`10-design.md`).
+- `X-Origin-Verify` and the IP bucket are skipped only where `06-api.md` says so: `/api/v1/health*` (both) and the webhook (IP bucket only; the internal caller sends `X-Origin-Verify`). The client IP comes from `CloudFront-Viewer-Address` in `aws` (missing → 403, fail closed) and from the socket peer in `local`.
+- `FileStorage` (local) signs presigned URLs with `s3_public_endpoint_url` and talks to MinIO with `s3_endpoint_url`; the AWS adapter uses `region_name="us-east-1"` with virtual-hosted addressing so URLs match the CSP host.
+- Settings come from `pydantic-settings` (`app/infrastructure/settings.py`); `runtime` selects `local` or `aws` adapters.
+
+## Database
+
+- One async service layer for both processes (`02-architecture.md` "Execution model", ADR 0011). API: async engine (asyncpg), one session per request, `async with session.begin()` around each use case. Workers: a per-process `asyncio.Runner` created in `worker_process_init`, holding its own async engine, Redis client and adapters; each task body is `runner.run(service.execute(...))`. Never `asyncio.run()` per task, never an engine at import time, no psycopg. Alembic uses the async `env.py` on asyncpg.
+- Port methods that do I/O are `async def`. Adapters over blocking SDKs (boto3, the local Lambda runner) wrap each call in `asyncio.to_thread`; nothing blocking runs on the event loop.
+- Capacity changes use one conditional `UPDATE ticket_types SET held = held + :q WHERE ... AND sold + held + :q <= capacity` per item, always in `ticket_type_id` order, and rely on the `sold + held <= capacity` CHECK as the last barrier.
+- Purchase limits (per identity in F1, per payment fingerprint in F2) are computed in PostgreSQL inside the transaction after `pg_advisory_xact_lock(hashtextextended(<scope key>, 0))`; never with a Redis counter. Row locks follow the order payment → reservation → ticket types (`05-async.md`).
+- Connect as `ticketlab_app` (DML only) with `sslmode=verify-full`; Alembic runs as `ticketlab_migrator`.
+- Every schema change is an Alembic migration with a meaningful message; never edit an applied migration.
+
+## Celery
+
+- Tasks live in `app/worker/tasks/`, take IDs (never ORM objects or personal data), run one service through the process's `asyncio.Runner` and contain no business logic (Command). They are routed by name to `default`, `payments` or `tickets` as listed in `05-async.md`. Run exactly one Beat process.
+- Global config: `task_acks_late=True`, `task_reject_on_worker_lost=True`, `task_acks_on_failure_or_timeout=False` (final failures reach `dead_letter`), `worker_prefetch_multiplier=1`, `worker_hijack_root_logger=False`, `task_ignore_result=True`, JSON serializer only.
+- Retries: `autoretry_for` only on transient errors, exponential backoff, max retries as specified; exhausted tasks end in the dead-letter queue.
+- Idempotency: check state first, then act; record work that is not naturally idempotent in `processed_tasks`.
+
+## Testing
+
+- pytest, pytest-asyncio, httpx `AsyncClient` with `ASGITransport`, testcontainers for PostgreSQL, Redis and RabbitMQ in integration tests.
+- Unit tests for `app/domain/` must not touch IO.
+- `tests/contract/`: one suite per port, parameterised over the local and AWS adapters (moto for AWS where possible).
+- `tests/security/`: one test per applicable S-xx control.
+- `tests/logging/`: the logging tests in `14-logging.md`, marked `@pytest.mark.logging` (registered in `pyproject.toml`) and protected like the security tests.
+- Use factories for test data; no shared mutable fixtures between tests.
+- The eleven MVP scenario tests carry `@pytest.mark.scenario` (registered in `pyproject.toml`), so `uv run pytest -m scenario` runs exactly them. The Python 3.14 guard tests in `tests/runtime/` carry `@pytest.mark.runtime` (also registered) and are listed in `docs/spec/13-runtime.md`.
+
+## boto3 (AWS adapters)
+
+- Clients are created once in the FastAPI `lifespan` (or the worker bootstrap) and injected; never inside loops, request handlers or hot paths.
+- Catch typed errors through `client.exceptions.<Name>`; import `ClientError` only from `botocore.exceptions`; translate them into domain exceptions. Never an empty `except`.
+- Use `client.get_paginator(...)` instead of manual `NextToken` loops.
+- No emojis in code, docstrings, comments, logs or messages.

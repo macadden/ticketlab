@@ -1,0 +1,157 @@
+# 06 · API
+
+About 30 REST endpoints under `/api/v1`, one webhook, one Lambda endpoint and an optional GraphQL
+endpoint. Every request enters through CloudFront → API Gateway; `/api/*` reaches FastAPI through a
+private VPC link. FastAPI's OpenAPI document (generated locally) is the contract the frontend types
+are generated from.
+
+## Endpoints
+
+"Owner" means the caller owns the resource; anything else answers 404 `not_found`.
+
+| Method and path | Who | Use case | Notes |
+| --- | --- | --- | --- |
+| `POST /api/v1/auth/dev-token` | none, `local` only | CU-01 | Body `{email, groups}` (`groups` ⊆ `["organizer"]`); returns an HS256 access token with the claims in Authentication. Not registered in `aws` |
+| `GET /api/v1/me` | authenticated | CU-01 | `{id, email, roles}` of the caller (provisioned by `get_current_user` if new, F0); repeats the pending door-assignment check idempotently |
+| `POST /api/v1/events` | organizer | CU-02 | Body `{title, description, city, venue, starts_at, on_sale_at?}` (`starts_at` in the future, `on_sale_at < starts_at`); creates `DRAFT` |
+| `PATCH /api/v1/events/{id}` | organizer (owner) | CU-02 | `DRAFT`: `title`, `description`, `city`, `venue`, `starts_at`, `on_sale_at`. `PUBLISHED`: `title`, `description`, `city`, `venue` only (409 `event_not_editable` for the dates); emits `EventUpdated` when published |
+| `POST /api/v1/events/{id}/ticket-types` | organizer (owner) | CU-02 | Body `{name, price_cents, capacity}`; only while `DRAFT`; at most 10 per event |
+| `DELETE /api/v1/events/{id}/ticket-types/{ticket_type_id}` | organizer (owner) | CU-02 | Only while `DRAFT`; 204 |
+| `POST /api/v1/events/{id}/poster-upload` | organizer (owner) | CU-03 | Presigned POST, see F7 |
+| `POST /api/v1/events/{id}/poster-confirm` | organizer (owner) | CU-03 | Magic-byte validation, see F7 |
+| `POST /api/v1/events/{id}/publish` | organizer (owner) | CU-04 | |
+| `GET /api/v1/events/search?q=&city=&from=&to=&page=` | public | CU-05 | `q` ≤ 100 chars, `page` ≤ 50, page size 20 |
+| `GET /api/v1/events/{id}` | public | CU-05 | Published events only; availability per ticket type; cached |
+| `GET /api/v1/organizer/events` | organizer | CU-02 | Own events, any status, paginated |
+| `GET /api/v1/organizer/events/{id}` | organizer (owner) | CU-02 | Full detail in any status, with ticket types (read from PostgreSQL, never from the search index) |
+| `GET /api/v1/organizer/events/{id}/stats` | organizer (owner) | CU-02 (MVP dashboard) | Sold, held, revenue per ticket type, from PostgreSQL; CU-12 adds the CSV in iteration 2 |
+| `PUT /api/v1/organizer/events/{id}/door-staff` | organizer (owner) | CU-15 | Body `{email}`; always 202 with the same body (F6) |
+| `DELETE /api/v1/organizer/events/{id}/door-staff/{email}` | organizer (owner) | CU-15 | 204, also for unknown emails; 503 if the DynamoDB revocation fails (fail closed, F6) |
+| `GET /api/v1/organizer/events/{id}/door-staff` | organizer (owner) | CU-15 | Emails and `created_at` only; never whether the account exists or the assignment is active |
+| `POST /api/v1/events/{id}/queue` | authenticated, account age, Turnstile | CU-17 (iteration 2) | Body `{turnstile_token}`; 202 with position |
+| `GET /api/v1/events/{id}/queue/me` | authenticated | CU-17 (iteration 2) | `{position, admitted, retry_after_s, admission_token?, sold_out}` |
+| `POST /api/v1/reservations` | authenticated | CU-06 | Header `Idempotency-Key` required (1–64 chars; same key and body → 200 with the stored reservation, same key and different body → 422 `idempotency_key_reused`); from iteration 2, `X-Admission-Token` for queued events and `X-Human-Token` when risk requires it |
+| `GET /api/v1/reservations/{id}` | buyer (owner) | CU-06 | Includes `expires_at` and `server_time` |
+| `DELETE /api/v1/reservations/{id}` | buyer (owner) | CU-06 | Cancels a `HELD` reservation; counts as an abandonment (S-23) |
+| `POST /api/v1/reservations/{id}/checkout` | buyer (owner) | CU-07 | Idempotent: 201 with a new `PENDING` payment, or 200 with the existing one; body `{payment_id, redirect_url}` |
+| `GET /api/v1/fake-gateway/payments/{id}` | buyer (owner), `fake_gateway_enabled` | CU-07 | Payment summary and the four test cards |
+| `POST /api/v1/fake-gateway/payments/{id}/decision` | buyer (owner), `fake_gateway_enabled` | CU-07 | Body `{decision: "approve"|"reject", test_card}`; 202; 409 `payment_not_pending` |
+| `POST /api/v1/webhooks/payments` | timestamp + HMAC | CU-07 | 202 after a valid signature; no auth dependency and no IP bucket; see F2 |
+| `GET /api/v1/me/tickets` | authenticated | CU-09 | |
+| `GET /api/v1/tickets/{id}/download-url` | holder | CU-09 | Presigned GET, 5 min, `Content-Disposition: attachment`; 409 while `PENDING_PDF` |
+| `GET /api/v1/me/notifications` | authenticated | CU-10 | Reads DynamoDB by the caller's `users.id` |
+| `POST /api/v1/me/notifications/{sk}/read` | authenticated | CU-10 | `sk` URL-encoded (it contains `#` and `:`), at most 100 characters; conditional update on the caller's own key, 404 for an unknown `sk` |
+| `GET /api/v1/me/door-events` | authenticated | CU-11 | Events where the caller is assigned door staff; repeats the pending `door_access` sync (F6) |
+| `GET /api/v1/health` · `GET /api/v1/health/ready` | none | — | Liveness; readiness checks DB, Redis, RabbitMQ; no version or dependency details in the body. Exempt from `X-Origin-Verify` and rate limits so the container healthcheck works; never exposed beyond that |
+| `POST /checkin` | Cognito JWT + `door_access` | CU-11 | API Gateway → Lambda, see F4 |
+| `POST /api/v1/dev/checkin` | dev token, `local` only | CU-11 | Local shim that invokes the `checkin` handler module against DynamoDB Local; not registered in `aws` |
+| `POST /api/v1/graphql` | public | CU-13 | Iteration 2 |
+
+No Lambda calls back into the API: everything a Lambda needs travels in its event.
+
+## Authentication and authorisation
+
+- `get_current_user` uses the `TokenVerifier` port, which returns a `Principal` (`issuer`, `subject`,
+  `email`, `email_verified`, `groups`), and then resolves or provisions the caller as in F0
+  (`04-flows.md`). Everything after it works with `users.id` (UUIDv7); the token's `sub` never leaves
+  the authentication dependency except as `users.auth_subject` (S-28, ADR 0010).
+  - `DevTokenVerifier` (local): HS256 with `jwt_dev_secret`; claims `iss = "urn:ticketlab:dev"`,
+    `sub`, `token_use = "access"`, `client_id = "ticketlab-dev"`, `email`, `email_verified = true`,
+    `cognito:groups`, `iat`, `exp = iat + 15 min`: the same claim names as a Cognito access token after
+    `pre_token`.
+  - Local `sub`: `dev_subject(email)` in `app/adapters/local/dev_tokens.py` returns
+    `str(uuid.uuid5(DEV_SUBJECT_NAMESPACE, email))`, with the email lower-cased and NFC-normalised (the
+    same normalisation as `event_staff`, not the S-22 canonical form, so `ana@` and `a.na+2@` get
+    different `sub` values; the second is then refused at provisioning with 403 `identity_conflict`
+    because both share one `identity_hash`, which is what `pre_signup` does in Cognito). `DEV_SUBJECT_NAMESPACE = UUID("e0386be3-c7a8-4ec5-8317-40516bbe7725")`
+    is a fixed random namespace used for nothing else (RFC 9562 §6.6). The same email always gets the
+    same `sub`, across restarts and database resets, without reading the database. It is never the
+    email itself, never `new_id()` or `uuid4()` (a new identity on every login), and the endpoint
+    never accepts a `sub` from the client. It is the only `uuid5` call in the repository.
+  - `CognitoTokenVerifier` (aws): fetches and caches the User Pool JWKS, `algorithms=["RS256"]`,
+    validates `iss`, `token_use == "access"`, `client_id` and `exp`, and requires the `email` claim and
+    `email_verified` equal to boolean `true`, both added by the `pre_token` Lambda.
+  - `sub` is an opaque, case-sensitive string (RFC 7519 §4.1.2; OpenID Connect Core §2 limits it to 255
+    ASCII characters). It is stored as text, never parsed as a UUID: Cognito's format is its own and may
+    not be a valid RFC 9562 UUID (`197e34f8-a0a1-7004-43ff-98fa5e2a412d` has version nibble 7 and a
+    non-RFC variant). Contract tests over both verifiers include that Cognito-style value and a
+    non-UUID `sub`, and a `sub` longer than 255 characters is rejected as `unauthenticated`.
+- Every authenticated user is a buyer. `require_role("organizer")` checks `cognito:groups`; the group
+  is granted only by `scripts/grant_organizer.py` run by an administrator.
+- Door staff is checked against `door_access`, never against a group.
+- Dependencies run as a chain (Chain of Responsibility): request id → `X-Origin-Verify` → rate limit
+  → authentication → role → ownership. Each one stops the request on failure.
+- The frontend uses Cognito Managed Login with Authorization Code + PKCE (RFC 9700) and requests
+  only the `openid email` scopes; access tokens last 15 minutes. Logout revokes the refresh token at
+  `/oauth2/revoke` and then redirects to the Managed Login `/logout` endpoint (F0 step 9).
+  `GlobalSignOut` is not used: it needs the `aws.cognito.signin.user.admin` scope, which would also let
+  a user change their own email through the Cognito API (S-28).
+- Session JWTs and QR JWTs are different systems with different keys, algorithms and `typ`; never mix them.
+
+## Hardening (see `11-security.md`)
+
+- Middleware rejects requests without a valid `X-Origin-Verify` in `aws` (S-01).
+- `TrustedHostMiddleware` with the API Gateway host, `api` (internal calls, F2) and `localhost`
+  (container healthcheck); no `CORSMiddleware`. CloudFront sends the API Gateway host to its origin
+  (managed origin request policy `AllViewerExceptHostHeader`); the `Host` actually seen behind the VPC
+  link is confirmed on Day 9 (verification V-02 in `09-roadmap.md`), and the list is adjusted if it
+  differs (never `*`).
+- `X-Origin-Verify` is required in `aws` on every route except `/api/v1/health*` (S-01); internal
+  callers (the fake gateway task) send it too.
+- `docs_url=None`, `redoc_url=None`, `openapi_url=None` in `aws` (S-15).
+- Every request and response model is a Pydantic model with `model_config = ConfigDict(extra="forbid")`
+  for requests and an explicit `response_model`; separate models per operation (S-09).
+- Strings, lists and numbers are bounded (`max_length`, `max_items`, `ge`/`le`).
+- Client IP for rate limiting comes from `CloudFront-Viewer-Address` (`<ip>:<port>`, IPv6 in brackets
+  or not; parse with `ipaddress`). In `aws` a request to a rate-limited route without a parseable
+  header is rejected (403 `forbidden`, fail closed); in `local` the socket peer address is used. From
+  iteration 2, risk signals use `CloudFront-Viewer-ASN` and `CloudFront-Viewer-JA4-Fingerprint`
+  (`12-bot-defense.md`).
+
+## Rate limits (GCRA, independent buckets, S-05)
+
+| Routes | Per identity | Per IP |
+| --- | --- | --- |
+| `POST /reservations` | 5/min | 20/min |
+| Other authenticated `POST`, `PUT`, `PATCH`, `DELETE` | 30/min | 60/min |
+| Authenticated `GET` | 120/min | 240/min |
+| Public `GET` (search, event detail) | — | 120/min |
+| `PUT /organizer/events/{id}/door-staff` | 30/hour per organizer | 60/hour |
+| `POST /auth/dev-token` (`local`) | — | 30/min |
+| Webhook, health | none (HMAC or exempt) | none |
+
+## Error format
+
+Problem details (RFC 9457, `application/problem+json`) with a stable `code` and the `request_id`.
+The exception hierarchy, the full code catalogue (API and `/checkin`), headers, fail-closed rules and
+how each error is logged are in `15-errors.md`; that file is the source of truth for codes.
+
+```json
+{
+  "type": "https://ticketlab.dev/errors/stock_unavailable",
+  "title": "Not enough tickets available",
+  "status": 409,
+  "detail": "Ticket type 019a4b7e-71aa-7c02-8e1f-0b9d3c2a4e10 has 1 ticket left.",
+  "code": "stock_unavailable",
+  "request_id": "019a4b7e-6c1d-7f3a-9b2e-5d8c4a1f0e77",
+  "errors": []
+}
+```
+
+Unhandled exceptions answer 500 `internal_error` with only `type`, `title`, `status`, `code` and
+`request_id`; the redacted stack trace goes to the logs (`14-logging.md`).
+
+## Conventions
+
+- JSON in `snake_case`. Money as integer `*_cents` plus `currency: "ARS"`. Datetimes in ISO 8601 UTC.
+- Pagination: `page` (1-based, ≤ 50) and `page_size` (≤ 50); responses carry `items`, `page`, `total`.
+- Poster URLs are relative (`/` + `poster_key`, served by CloudFront under `/posters/*`, F7).
+- Every response, including errors, includes `X-Request-ID` (generated by the API, never taken from the client) for log correlation (`14-logging.md`).
+- Never return `jti`, `raw_payload`, presigned upload policies after use, other users' emails, or
+  `auth_issuer` / `auth_subject` of anyone.
+
+## GraphQL (iteration 2)
+
+Strawberry mounted at `/api/v1/graphql`, read-only, public fields only. Query
+`events(city: String, from: DateTime, to: DateTime): [Event!]!` with nested `ticketTypes`. DataLoaders
+avoid N+1; query depth ≤ 4, cost limit, alias limit, introspection disabled in `aws` (S-19).
