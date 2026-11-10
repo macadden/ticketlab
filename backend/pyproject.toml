@@ -1,0 +1,68 @@
+[project]
+name = "ticketlab-backend"
+version = "0.1.0"
+description = "TicketLab backend: FastAPI API and Celery workers"
+requires-python = ">=3.14,<3.15"
+dependencies = [
+    "asyncpg>=0.31",
+    "celery>=5.6.3",
+    "fastapi>=0.162.0",
+    "pydantic>=2.14.2",
+    "pydantic-settings>=2.16.2",
+    "structlog>=26.1.0",
+    "uvicorn[standard]>=0.54.0",
+]
+
+[tool.uv]
+package = false
+
+[dependency-groups]
+dev = [
+    "httpx>=0.28.1",
+    "mypy>=2.4.1",
+    "packaging>=26.3",
+    "pip-audit>=2.10.1",
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.4.1.post1",
+    "ruff>=0.17.3",
+]
+
+[tool.ruff]
+target-version = "py314"
+line-length = 100
+
+[tool.ruff.lint]
+select = [
+    "E", "F", "W", "I", "UP", "B", "ASYNC", "RUF",
+    # Logging and exception rules required by docs/spec/14-logging.md and 15-errors.md
+    "G", "LOG", "T20", "BLE", "S110", "S112", "TRY400", "TRY401",
+    # Banned APIs (backend rules: Identifiers; R-03 in docs/spec/13-runtime.md)
+    "TID251",
+]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"uuid.uuid4".msg = "Use app.domain.ids.new_id() (UUIDv7) for identifiers."
+"uuid.uuid7".msg = "Call app.domain.ids.new_id() instead of uuid.uuid7() directly."
+"__future__.annotations".msg = "Python 3.14 evaluates annotations lazily (PEP 649); see R-03 in docs/spec/13-runtime.md."
+
+[tool.mypy]
+python_version = "3.14"
+strict = true
+plugins = ["pydantic.mypy"]
+
+[tool.pydantic-mypy]
+init_forbid_extra = true
+init_typed = true
+warn_required_dynamic_aliases = true
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "--strict-markers -ra"
+markers = [
+    "runtime: Python 3.14 guard tests (docs/spec/13-runtime.md)",
+    "scenario: the eleven MVP scenario tests (docs/spec/09-roadmap.md)",
+    "logging: logging tests (docs/spec/14-logging.md)",
+]
