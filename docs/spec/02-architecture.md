@@ -70,7 +70,7 @@ no CORS. Rationale and threat model: `11-security.md` (S-01).
 ## Ports and adapters
 
 Business logic depends on interfaces in `backend/app/ports/`. `settings.runtime` (`local` | `aws`)
-selects one of two Abstract Factories, `LocalInfrastructure` or `AwsInfrastructure`, in
+(required, no default: a missing or unknown `TICKETLAB_RUNTIME` fails startup) selects one of two Abstract Factories, `LocalInfrastructure` or `AwsInfrastructure`, in
 `app/infrastructure/container.py` (the composition root). Patterns and SOLID rules: `10-design.md`.
 
 Every port method that does I/O is `async def`. Services are async and are shared by the API and the
@@ -192,7 +192,7 @@ F0 in `04-flows.md`).
 
 ```
 backend/
-  .python-version        # 3.14
+  .python-version        # 3.14 patch pin (13-runtime.md)
   pyproject.toml         # uv project
   uv.lock
   app/

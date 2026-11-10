@@ -9,15 +9,15 @@ Spec: `docs/spec/02-architecture.md`, `03-domain.md`, `04-flows.md`, `05-async.m
 
 ## Environment
 
-- Python 3.14, pinned in `backend/.python-version`; `requires-python = ">=3.14,<3.15"` in `pyproject.toml`.
+- Python 3.14, patch pinned in `backend/.python-version` (at or above the CPython floor in `docs/spec/13-runtime.md`); `requires-python = ">=3.14,<3.15"` in `pyproject.toml`.
 - `uv` owns the virtual environment (`backend/.venv`). Bootstrap with `cd backend && uv sync`.
 - Add dependencies with `uv add` / `uv add --dev`; never edit `uv.lock` by hand, never use pip.
-- Run tools through `uv run` (`uv run fastapi dev app/main.py`, `uv run pytest`, `uv run celery -A app.worker.celery_app worker -Q default`).
+- Run tools through `uv run` (`uv run uvicorn app.main:create_app --factory --reload`, `uv run pytest`, `uv run celery -A app.worker.celery_app worker -Q default`).
 - Docker images install dependencies with `uv sync --frozen --no-dev` from the committed lock file.
 
 ## Python 3.14 compatibility (risk register in `docs/spec/13-runtime.md`)
 
-- Version floors: `celery>=5.6.3`, `pydantic>=2.12`, `asyncpg>=0.31`. Never pin FastAPI, Pydantic, SQLAlchemy, Celery or kombu to a release older than the floor or one whose wheels or classifiers predate 3.14 (R-01, R-03).
+- Version floors: `celery>=5.6.3`, `pydantic>=2.14.2`, `asyncpg>=0.31`. Never pin FastAPI, Pydantic, SQLAlchemy, Celery or kombu to a release older than the floor or one whose wheels or classifiers predate 3.14 (R-01, R-03).
 - Annotations are evaluated lazily (PEP 649). Do not add `from __future__ import annotations`. Any type used in a Pydantic model, a FastAPI signature, a SQLAlchemy `Mapped[...]` or a Celery task signature must be importable at runtime, never only under `if TYPE_CHECKING:` (R-01, R-03).
 - Pydantic models, ORM models and Celery tasks are defined at module level, never inside functions, closures or other classes (R-02).
 - Do not use `ProcessPoolExecutor` or `multiprocessing` in `app/`; if one is ever needed, pass an explicit `mp_context` and record why in an ADR. Celery's prefork pool (billiard) is the only process pool (R-05).

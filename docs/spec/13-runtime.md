@@ -8,7 +8,7 @@ Facts below were checked on 2026-10-23; re-check them in every watch run instead
 
 | Where | Value |
 | --- | --- |
-| Backend, Celery workers, Beat | CPython 3.14 (`backend/.python-version`, `requires-python = ">=3.14,<3.15"`) |
+| Backend, Celery workers, Beat | CPython 3.14, patch pinned in `backend/.python-version` (currently `3.14.10`, at or above the CPython floor below); `requires-python = ">=3.14,<3.15"` |
 | Docker base images | `python:3.14.<patch>-slim-<debian release>`, full tag pinned, never `latest` or a bare `3.14` |
 | Lambdas | `python3.14` runtime, `arm64`, Amazon Linux 2023 |
 | SAM build image | `public.ecr.aws/sam/build-python3.14` |
@@ -25,8 +25,9 @@ image exist; record the move in an ADR.
 
 | Package | Floor | Reason |
 | --- | --- | --- |
+| CPython | 3.14.10 | Latest expedited security release (2026-10-25: `ssl`, `tarfile`, eMudhra CA distrust); 3.14.8 and 3.14.9 were security releases too. `pip-audit` does not check the interpreter, so `test_interpreter.py` does. Raise it with every CPython security release |
 | `celery` | 5.6.3 | 5.6.0 has initial 3.14 support; 5.6.3 fixes a `NameError` with `TYPE_CHECKING` annotations under PEP 649. Move to 5.7 once it is final (it adds the 3.14 classifier) |
-| `pydantic` | 2.12 | First release with 3.14 support; Pydantic V1 does not work on 3.14 |
+| `pydantic` | 2.14.2 | 2.12 was the first release with 3.14 support (Pydantic V1 does not work on 3.14); 2.14.2 fixes GHSA-qpmf-fgh3-ff25 and GHSA-3r8g-cqwr-jr29 (`extra="allow"` paths) |
 | `asyncpg` | 0.31 | First release with 3.14 support |
 | `structlog` | 26.1.0 | Logging library (`14-logging.md`, ADR 0009); 26.1.0 lists Python 3.14 in its classifiers (checked 2026-10-23 on PyPI) |
 | Any other package | a release with cp314 wheels, or pure Python with 3.14 in its classifiers or CI | Avoid source builds and untested combinations |
@@ -50,7 +51,7 @@ assertion. Create each one as soon as the code it guards exists (the first two o
 
 | File | Asserts |
 | --- | --- |
-| `test_interpreter.py` | `sys.version_info[:2] == (3, 14)` and the installed versions of the packages in the floors table are at or above their floor |
+| `test_interpreter.py` | `sys.version_info[:2] == (3, 14)`, the patch at or above the CPython floor, and the installed versions of the packages in the floors table are at or above their floor |
 | `test_ids.py` | `new_id()` returns `uuid.UUID` with `version == 7`; consecutive ids sort in creation order |
 | `test_annotations_runtime.py` | No module under `app/` contains `from __future__ import annotations`; `typing.get_type_hints` succeeds for every FastAPI route endpoint and dependency; `sqlalchemy.orm.configure_mappers()` succeeds |
 | `test_models_runtime.py` | Every `BaseModel` subclass in `app/` (and in each Lambda) is complete (`__pydantic_complete__`) and its JSON schema builds; an AST scan finds no `BaseModel` or ORM class defined inside a function |
@@ -107,3 +108,4 @@ Append one row per `/runtime-watch` run; never rewrite earlier rows.
 | Date (UTC) | CPython | Celery | Findings (critical / high / medium / low) | Follow-up |
 | --- | --- | --- | --- | --- |
 | 2026-10-23 | 3.14.9 latest; 3.13 security-only | 5.6.3 stable, 5.7.0rc1 | Initial assessment: R-01..R-05 recorded, no code yet | Create guard tests and CI on Day 1 |
+| 2026-11-03 | 3.14.10 latest (3.14.8, .9 and .10 security releases); venv was on 3.14.7; 3.15 released 2026-10-09 | 5.6.3 stable, 5.7.0rc1 (no final) | 1 / 0 / 0 / 4: CPython 3.14.7 behind security releases (critical); pydantic GHSA-qpmf-fgh3-ff25 and GHSA-3r8g-cqwr-jr29, locked 2.14.2 not affected (low); no interpreter patch guard (low); annotations and models guards possibly due (low); 3.15 doc drift (low). `pip-audit` clean, no drift, `-m runtime` 7 passed | Done the same day: uv 0.13.7, CPython 3.14.10 pinned in `.python-version`, CPython floor 3.14.10 and pydantic floor 2.14.2 with guard tests. Pending: annotations and models guards (Day 1C), Lambda and npm audits once those projects exist |
