@@ -67,6 +67,20 @@ Run `/runtime-watch` (it delegates to `runtime-watch-agent`, which is read-only)
 - before every `/release-and-push`;
 - at least every 14 days while the project is active.
 
+Two reminders make the last two triggers hard to miss (both built on Day 1C):
+
+- **In Claude Code sessions:** a `SessionStart` hook (a script under `.claude/hooks/`, registered in
+  `.claude/settings.json`). It reads the date in the first column of the last row of the "Watch log"
+  table below. When that date is 14 or more days before today (UTC), it reports
+  `runtime-watch last run N days ago — run /runtime-watch`, and otherwise it says nothing. It is
+  read-only, makes no network calls, never blocks or fails session start, and reports a single line
+  if the table cannot be parsed, rather than staying silent.
+- **Outside sessions:** a step in `.github/workflows/runtime-watch.yml` compares
+  `backend/.python-version` with the latest CPython 3.14.x release published on python.org. It fails
+  the job when a newer patch exists, so GitHub emails the owner, and it names both versions. A
+  newer patch is handled like any watch finding: report, suggest the bump, and raise the CPython
+  floor once the user agrees. It never edits files.
+
 The run checks:
 
 1. The interpreter: latest 3.14.x on python.org, whether the pinned patch is behind it, and any CPython security release since the last run.
@@ -99,7 +113,7 @@ Every suggested fix must:
 Configured on Day 1 together with CI, so GitHub notifies the owner by email even when no session is open:
 
 - `.github/dependabot.yml` for `uv` (`/backend`), `pip` (each `/lambdas/<name>`), `npm` (`/frontend`, added on Day 6 once `frontend/package-lock.json` exists), `docker` (`/infra`) and `github-actions`, with Dependabot alerts and security updates enabled in the repository settings. Dependabot pull requests are suggestions: they are merged only after `check all` and the runtime and scenario tests pass.
-- `.github/workflows/runtime-watch.yml` scheduled weekly (and on `workflow_dispatch`) running `pip-audit`, `npm audit --omit=dev` and `pytest -m runtime`; a failure emails the owner. The `npm audit` step runs only when `frontend/package-lock.json` exists (the frontend starts on Day 6), and the same condition applies to it in the CI workflow.
+- `.github/workflows/runtime-watch.yml` scheduled weekly (and on `workflow_dispatch`) running `pip-audit`, `npm audit --omit=dev`, `pytest -m runtime` and the CPython patch check from "Watch procedure"; a failure emails the owner. The `npm audit` step runs only when `frontend/package-lock.json` exists (the frontend starts on Day 6), and the same condition applies to it in the CI workflow.
 
 ## Watch log
 
