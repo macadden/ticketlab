@@ -1,6 +1,11 @@
+"""Health probes (06-api.md). Exempt from X-Origin-Verify and rate limits (S-01) so the container
+healthcheck works; that exemption is wired with the dependency chain on Day 2."""
+
 from fastapi import APIRouter, status
 
-from app.api.v1.schemas.health import HealthResponse
+from app.api.deps import InfrastructureDep
+from app.api.v1.schemas.health import HealthResponse, ReadinessResponse
+from app.api.v1.schemas.problem import Problem
 
 router = APIRouter(tags=["health"])
 
@@ -9,3 +14,15 @@ router = APIRouter(tags=["health"])
 async def health() -> HealthResponse:
     """Liveness: the process is up and serving requests."""
     return HealthResponse(status="ok")
+
+
+@router.get(
+    "/health/ready",
+    response_model=ReadinessResponse,
+    status_code=status.HTTP_200_OK,
+    responses={status.HTTP_503_SERVICE_UNAVAILABLE: {"model": Problem}},
+)
+async def ready(infrastructure: InfrastructureDep) -> ReadinessResponse:
+    """Readiness: PostgreSQL, Redis and RabbitMQ answer. 503 service_unavailable otherwise."""
+    await infrastructure.check_ready()
+    return ReadinessResponse(status="ready")

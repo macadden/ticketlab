@@ -5,15 +5,15 @@ from pathlib import Path
 
 import pytest
 
-from app.infrastructure.settings import Settings
 from app.main import create_app
 from tests.conftest import ClientFactory
+from tests.factories import make_settings
 
 DOC_PATHS = ["/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json"]
 
 # Every route the aws app may expose. Grows with each endpoint in 06-api.md; dev-only routes
 # (/auth/dev-token, /dev/checkin) must never appear here.
-AWS_ROUTES = {("/api/v1/health", "get")}
+AWS_ROUTES = {("/api/v1/health", "get"), ("/api/v1/health/ready", "get")}
 
 APP_DIR = Path(__file__).resolve().parents[2] / "app"
 
@@ -48,7 +48,7 @@ def test_s15_aws_route_table_is_the_allow_list() -> None:
     # routers as private lazy objects in app.routes). It builds even with openapi_url=None and
     # lists every route with include_in_schema=True, which every TicketLab route must keep
     # because the frontend types are generated from this document (07-frontend.md).
-    app = create_app(Settings(runtime="aws"))
+    app = create_app(make_settings("aws"))
     exposed = {
         (path, method)
         for path, operations in app.openapi()["paths"].items()

@@ -9,13 +9,14 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
+from app.api.errors import register_error_handlers
 from app.api.v1.router import api_router
 from app.infrastructure.container import build_infrastructure
-from app.infrastructure.settings import Settings
+from app.infrastructure.settings import Settings, load_settings
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
-    settings = settings or Settings()
+    settings = settings or load_settings()
     infrastructure = build_infrastructure(settings)
 
     @asynccontextmanager
@@ -38,5 +39,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         openapi_url="/openapi.json" if docs else None,
         swagger_ui_oauth2_redirect_url="/docs/oauth2-redirect" if docs else None,
     )
+    register_error_handlers(app)
     app.include_router(api_router)
     return app
