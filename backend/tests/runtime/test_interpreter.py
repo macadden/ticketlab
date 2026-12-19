@@ -15,7 +15,7 @@ pytestmark = pytest.mark.runtime
 CPYTHON_FLOOR = (3, 14, 10)
 
 FLOORS = {
-    "celery": "5.6.3",
+    "celery": "5.7.0",
     "pydantic": "2.14.2",
     "asyncpg": "0.31",
     "structlog": "26.1.0",
