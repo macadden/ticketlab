@@ -1,0 +1,132 @@
+# TicketLab local stack (docs/spec/02-architecture.md, .claude/rules/infra.md).
+# Day 1B: postgres, redis, rabbitmq, api, worker-default. Day 4 adds minio; Day 5 adds opensearch
+# and dynamodb-local (09-roadmap.md).
+# Secrets come from infra/.env (git-ignored; copy infra/.env.example) or the shell environment;
+# ${VAR:?} makes compose refuse to start without them. Published ports bind to 127.0.0.1 only;
+# the host side is overridable (TICKETLAB_*_HOST_PORT) when another local service holds it.
+name: ticketlab
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-backend-env: &backend-env
+  TICKETLAB_RUNTIME: local
+  TICKETLAB_DB_HOST: postgres
+  TICKETLAB_DB_APP_PASSWORD: ${TICKETLAB_DB_APP_PASSWORD:?set TICKETLAB_DB_APP_PASSWORD in infra/.env}
+  # No TICKETLAB_DB_MIGRATOR_PASSWORD: the long-running API and workers never hold the DDL
+  # credential (S-11). Alembic gets it only where it runs (infra/README.md).
+  TICKETLAB_REDIS_HOST: redis
+  TICKETLAB_REDIS_PASSWORD: ${TICKETLAB_REDIS_PASSWORD:?set TICKETLAB_REDIS_PASSWORD in infra/.env}
+  TICKETLAB_RABBITMQ_HOST: rabbitmq
+  TICKETLAB_RABBITMQ_PASSWORD: ${TICKETLAB_RABBITMQ_PASSWORD:?set TICKETLAB_RABBITMQ_PASSWORD in infra/.env}
+  TICKETLAB_LAMBDA_HANDLERS_DIR: /lambdas
+
+x-backend-depends: &backend-depends
+  postgres:
+    condition: service_healthy
+  redis:
+    condition: service_healthy
+  rabbitmq:
+    condition: service_healthy
+
+services:
+  postgres:
+    image: postgres:16.15-trixie
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in infra/.env}
+      POSTGRES_DB: ticketlab
+      # Read only by the initdb hook that creates ticketlab_app and ticketlab_migrator (S-11).
+      TICKETLAB_DB_APP_PASSWORD: ${TICKETLAB_DB_APP_PASSWORD:?set TICKETLAB_DB_APP_PASSWORD in infra/.env}
+      TICKETLAB_DB_MIGRATOR_PASSWORD: ${TICKETLAB_DB_MIGRATOR_PASSWORD:?set TICKETLAB_DB_MIGRATOR_PASSWORD in infra/.env}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./postgres/initdb:/docker-entrypoint-initdb.d:ro
+      - ../scripts:/ticketlab-scripts:ro
+    ports:
+      - "127.0.0.1:${TICKETLAB_POSTGRES_HOST_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready --username postgres --dbname ticketlab"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    mem_limit: 512m
+    logging: *logging
+
+  redis:
+    image: redis:7.4.12-bookworm
+    environment:
+      REDIS_PASSWORD: ${TICKETLAB_REDIS_PASSWORD:?set TICKETLAB_REDIS_PASSWORD in infra/.env}
+    # S-12: password required; not published outside the Docker network. Cache only: no persistence.
+    command: ["sh", "-c", "exec redis-server --requirepass \"$$REDIS_PASSWORD\" --save '' --appendonly no"]
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    mem_limit: 256m
+    logging: *logging
+
+  rabbitmq:
+    image: rabbitmq:4.3.7-management
+    # The node name (and its data directory) depends on the hostname: keep it fixed.
+    hostname: rabbitmq
+    environment:
+      # S-12: user ticketlab on vhost ticketlab; with a default user set, guest is never created.
+      RABBITMQ_DEFAULT_USER: ticketlab
+      RABBITMQ_DEFAULT_PASS: ${TICKETLAB_RABBITMQ_PASSWORD:?set TICKETLAB_RABBITMQ_PASSWORD in infra/.env}
+      RABBITMQ_DEFAULT_VHOST: ticketlab
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    ports:
+      - "127.0.0.1:${TICKETLAB_RABBITMQ_UI_HOST_PORT:-15672}:15672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 20s
+    mem_limit: 512m
+    logging: *logging
+
+  api:
+    build:
+      context: ../backend
+    image: ticketlab-backend:local
+    environment: *backend-env
+    volumes:
+      - ../lambdas:/lambdas:ro
+    ports:
+      - "127.0.0.1:${TICKETLAB_API_HOST_PORT:-8000}:8000"
+    depends_on: *backend-depends
+    mem_limit: 512m
+    logging: *logging
+
+  worker-default:
+    image: ticketlab-backend:local
+    pull_policy: never
+    command: ["celery", "-A", "app.worker.celery_app", "worker", "-Q", "default", "-c", "4", "--loglevel", "INFO"]
+    environment: *backend-env
+    volumes:
+      - ../lambdas:/lambdas:ro
+    # Liveness of the main worker process only: children that cannot build their runtime exit
+    # and are respawned (app/worker/celery_app.py), which this check does not show.
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A app.worker.celery_app inspect ping --timeout 5 --destination celery@$$HOSTNAME"]
+      interval: 30s
+      timeout: 15s
+      retries: 3
+      start_period: 20s
+    depends_on:
+      <<: *backend-depends
+      api:
+        condition: service_started
+    mem_limit: 768m
+    logging: *logging
+
+volumes:
+  postgres-data:
+  rabbitmq-data:

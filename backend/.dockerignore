@@ -1,0 +1,14 @@
+.venv/
+**/__pycache__/
+**/*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+tests/
+# Never ship environment files, keys or certificates from anywhere in the context.
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+Dockerfile
+.dockerignore
