@@ -18,7 +18,7 @@ disable-model-invocation: true
 ## Step 1: Validate
 
 1. `make lint` and `make test` (backend, Lambdas, frontend).
-2. The eleven MVP scenario tests pass (`check scenarios`).
+2. The twelve MVP scenario tests pass (`check scenarios`).
 3. `cd frontend && npm run build`.
 4. Generated API types are current: `git diff --exit-code frontend/src/api/schema.d.ts` after `npm run gen:api` with the backend running (skip with a note if the backend is not up).
 5. `docker compose -f infra/compose.local.yml config --quiet` and the same for `compose.aws.yml`.

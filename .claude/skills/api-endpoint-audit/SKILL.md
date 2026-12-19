@@ -16,7 +16,7 @@ do not edit code unless the user asks.
 4. For each built endpoint, map tests in `backend/tests/` (and Lambda tests) and classify: covered, partially covered, missing.
 5. Check per endpoint: 401 without token, 401 for a token without a verified `email` claim, the caller resolved to `users.id` (never the token `sub`), 404 for another user's resource, 422 for a malformed UUID in the path, 422 for extra and out-of-range fields, role check, rate limit (429), idempotency (`Idempotency-Key` on reservations), conflict (409), problem-details body with `request_id` and the exact `code` from `docs/spec/15-errors.md`, the audit events from `14-logging.md` (success and refusal), and the runtime gate (dev routes and fake gateway absent with `runtime=aws`).
 6. Compare test payloads with real frontend payloads (headers, multipart poster upload goes to S3 directly, not to the API).
-7. Cross-check the eleven MVP scenario tests and `tests/security/` against the controls they claim.
+7. Cross-check the twelve MVP scenario tests and `tests/security/` against the controls they claim.
 
 ## Deliverables
 

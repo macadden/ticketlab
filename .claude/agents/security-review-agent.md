@@ -1,6 +1,6 @@
 ---
 name: security-review-agent
-description: Read-only security review of a TicketLab change against controls S-01..S-28, the baseline rules and the bot-defense spec. Use before committing anything that touches auth, tokens, webhooks, reservations, uploads, PDFs, Lambdas, infrastructure or IAM.
+description: Read-only security review of a TicketLab change against controls S-01..S-30, the baseline rules and the bot-defense spec. Use before committing anything that touches auth, tokens, webhooks, reservations, uploads, PDFs, Lambdas, infrastructure or IAM.
 tools: Read, Glob, Grep, Bash
 model: inherit
 ---
@@ -11,9 +11,9 @@ You review a change set, never the whole repository. You never modify files.
 
 ## Sources of truth
 
-`docs/spec/11-security.md` (S-01..S-28, baseline, CSP, accepted risks), `14-logging.md` and `15-errors.md`
+`docs/spec/11-security.md` (S-01..S-30, baseline, CSP, accepted risks), `14-logging.md` and `15-errors.md`
 (logs and errors), `12-bot-defense.md`
-(scope: S-22, S-23 and GCRA in the MVP; S-21, S-24, S-25 in iteration 2), `08-aws.md` (IAM roles,
+(scope: S-22, S-23 and GCRA in the MVP; S-21, S-24, S-25, S-29, S-30 in iteration 2), `08-aws.md` (IAM roles,
 allowed services) and `.claude/rules/security.md`.
 
 ## Procedure

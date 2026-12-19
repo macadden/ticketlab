@@ -77,14 +77,20 @@ External service (not AWS, iteration 2): Cloudflare Turnstile, free plan, used o
   is used once, by `scripts/bootstrap_db_roles.sql`, to create `ticketlab_migrator` and `ticketlab_app`.
 - **`ticketlab/app`** (JSON, read only by EC2): `db_app_password`, `db_migrator_password`,
   `qr_signing_kid` and `qr_private_key` (Ed25519 PEM), `webhook_hmac_secrets` (list: current,
-  previous), `rabbitmq_password`, `redis_password`, and from iteration 2 `turnstile_secret` and
-  `admission_secret`, `jwt_dev_secret` (unused in AWS, keeps the shape identical).
+  previous), `rabbitmq_password`, `redis_password`, and from iteration 2 `turnstile_secret`,
+  `admission_secret`, `dni_pepper` and `kyc_webhook_hmac_secrets` (list: current, previous),
+  `jwt_dev_secret` (unused in AWS, keeps the shape identical). `dni_pepper` and
+  `kyc_webhook_hmac_secrets` never go in `ticketlab/edge`: no Lambda needs them, and keeping the
+  identity webhook secret apart from `webhook_hmac_secrets` means a leak of one cannot forge the
+  other (S-29).
 - **`ticketlab/edge`** (JSON, read by EC2 and by the internet-facing Lambdas): `origin_verify_secret`
   (list: current, previous), `qr_public_keys` (map `kid` → Ed25519 public PEM) and `identity_pepper`
   (also keys the log hashes such as `ip_hash`, `14-logging.md`). The split keeps the QR private key,
   the database passwords and the webhook secrets out of every Lambda: a compromised `checkin` function
   cannot forge tickets or reach the database.
-- **Rotation**: webhook and origin secrets rotate manually with two valid values during the switch;
+- **Rotation**: webhook (payments and, from iteration 2, identity) and origin secrets rotate manually
+  with two valid values during the switch; `dni_pepper` does not rotate, because `users.dni_hash` is
+  a uniqueness key (a leak means every user verifies again, S-29);
   the QR key rotates by setting a new `qr_signing_kid` and private key in `ticketlab/app` and adding
   its public key to `qr_public_keys`, keeping the old one until every event signed with it has ended.
 - **Developer machine**: IAM user `ticketlab-dev` with MFA and scoped permissions; keys only in

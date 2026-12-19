@@ -32,7 +32,9 @@ own stable `code`; nothing internal ever reaches the client. The wire format sum
 3. **Same answer where the difference would leak.** 404 for resources the caller may not see; the
    same 202 for door staff whether the email exists; one `invalid_signature` for stale and wrong
    webhook signatures; one `unauthenticated` for missing, expired and invalid tokens; one
-   `ticket_invalid` for every QR signature or claim failure. The real reason goes to the log only.
+   `ticket_invalid` for every QR signature or claim failure; from iteration 2, one generic
+   `rejected` status for every failed DNI verification, including a DNI already bound to another
+   account (S-29). The real reason goes to the log only.
 4. **Fail closed** (ASVS 16.5.3, CWE-636). An error inside authentication, authorisation, origin
    check, rate limiting, idempotency, signature or amount verification rejects the request. Redis
    unreachable during rate limiting answers 503; it never skips the limit. A payment is never
@@ -45,7 +47,10 @@ own stable `code`; nothing internal ever reaches the client. The wire format sum
    types never reach services or routers. Repositories map named constraints to domain errors
    (`uq_reservations_buyer_event_held` → `ReservationAlreadyActive`, `uq_users_issuer_identity` and the
    `users.email` unique → `IdentityConflict`, `uq_payments_reservation_pending` → return the existing
-   payment); an unmapped integrity error is a bug and becomes `internal_error`.
+   payment; from iteration 2, `uq_reservations_admission_jti` → `AdmissionRequired` (a replayed
+   admission token), `uq_identity_verifications_user_pending` → `IdentityVerificationPending`
+   and, inside `process_identity_result`, `uq_users_dni_hash` → verification `REJECTED` with reason
+   `dni_already_bound`); an unmapped integrity error is a bug and becomes `internal_error`.
 7. **Handle or raise, never both, never swallow.** No bare `except`, no `except Exception: pass`,
    no `except` that returns a default value for a security decision (CWE-390). Catch the narrowest
    type; re-raise with `raise ... from exc` to keep the cause for the logs.
@@ -90,6 +95,7 @@ TicketLabError
 └── InfrastructureError         unexpected; never shown in detail     ERROR,   outcome=error
     ├── DependencyUnavailable    503   retryable=True, Retry-After: 5
     ├── IntegrationError         500   a dependency answered something impossible
+    ├── TransactionAborted       500   PostgreSQL 40P01 or 40001; retryable=True (Celery only)
     └── ConfigurationError       —     raised at startup; the process exits
 ```
 
@@ -125,7 +131,7 @@ in the frontend.
 | `ticket_not_ready` | 409 | Conflict | Ticket is still being generated | Download while `PENDING_PDF` | Keep polling |
 | `payment_not_pending` | 409 | Conflict | Payment already processed | Fake gateway decision on a non-`PENDING` payment | Reload |
 | `ticket_limit_exceeded` | 422 | RuleViolation | Ticket limit exceeded | More than 6 per identity and event, counting `HELD` and `CONFIRMED` reservations | Reduce quantity |
-| `event_not_publishable` | 422 | RuleViolation | Event cannot be published | Not `DRAFT`, no ticket types or past `starts_at`; `errors` lists reason codes | Fix the event |
+| `event_not_publishable` | 422 | RuleViolation | Event cannot be published | Not `DRAFT`, no ticket types or past `starts_at`; from iteration 2, a queued event whose identity cutoff has passed (`identity_cutoff_passed`); `errors` lists reason codes | Fix the event |
 | `unknown_ticket_type` | 422 | RuleViolation | Unknown ticket type for this event | Item references a ticket type of another event or none | Reload event |
 | `invalid_upload` | 422 | RuleViolation | Invalid upload | Poster is not a real JPEG or PNG, or exceeds 5 MB (S-07) | Choose another file |
 | `idempotency_key_reused` | 422 | RuleViolation | Idempotency-Key reused with a different request | Same key, different `idempotency_fingerprint` (F1) | New key |
@@ -133,9 +139,13 @@ in the frontend.
 | `reservation_cooldown` | 429 | RateLimited | Reservations paused for this event | Abandonment penalty active (S-23) | Show remaining time |
 | `internal_error` | 500 | — | Internal error | Anything unexpected | Generic message with `request_id` |
 | `service_unavailable` | 503 | DependencyUnavailable | Service temporarily unavailable | A dependency needed by this endpoint is down | Retry after `retry_after_s` |
-| `admission_required` (iteration 2) | 403 | Forbidden | Admission required | Queued event without a valid, unused admission token | Join the queue |
+| `admission_required` (iteration 2) | 403 | Forbidden | Admission required | Queued event without a valid, unused admission token: missing, foreign, expired, superseded by a rejoin, or already carried by a reservation (including a concurrent replay caught by `uq_reservations_admission_jti`) | Join the queue, or follow the `/queue/me` status |
 | `human_verification_required` (iteration 2) | 403 | Forbidden | Human verification required | Risk score needs a fresh Turnstile token | Show Turnstile |
-| `account_too_new` (iteration 2) | 403 | Forbidden | Account too new for this event | Younger than `min_account_age_hours` | Show message |
+| `identity_verification_required` (iteration 2) | 403 | Forbidden | Identity verification required | Queued event (join or reservation) and the caller has no verified DNI (S-29) | Go to `/me/identity` |
+| `identity_verified_too_late` (iteration 2) | 403 | Forbidden | Identity verified after the cutoff | Queued event and the caller's DNI was verified after `on_sale_at - identity_lead_hours`; extension `cutoff_at` (S-21) | Show the cutoff date; do not retry |
+| `identity_verification_pending` (iteration 2) | 409 | Conflict | Identity verification in progress | Starting a verification while one is `PENDING` (F9) | Show the pending verification |
+| `identity_already_verified` (iteration 2) | 409 | Conflict | Identity already verified | Starting a verification after one was approved; the DNI is immutable (S-29) | Show the verified state |
+| `identity_verification_not_pending` (iteration 2) | 409 | Conflict | Identity verification already decided | Fake identity provider decision on a verification that is not `PENDING` | Reload |
 
 ### Door check-in Lambda (`POST /checkin`)
 
@@ -181,7 +191,8 @@ X-Request-ID: 019a4b7e-6c1d-7f3a-9b2e-5d8c4a1f0e77
   Pydantic's `loc`, `type` and `msg`, never its `input` or `ctx`. Custom validators raise messages
   without the offending value.
 - Extensions: `retry_after_s` with 429 and 503 (also in the `Retry-After` header); `scanned_at` and
-  `result` in `/checkin` failures.
+  `result` in `/checkin` failures; `cutoff_at` (ISO 8601 UTC) with `identity_verified_too_late`
+  (iteration 2).
 - Headers: `Cache-Control: no-store` on every error; `WWW-Authenticate: Bearer` on 401 without a
   token and `WWW-Authenticate: Bearer error="invalid_token"` on 401 with a rejected token
   (RFC 6750); `Retry-After` on 429 and 503.
@@ -200,6 +211,7 @@ X-Request-ID: 019a4b7e-6c1d-7f3a-9b2e-5d8c4a1f0e77
 | `RequestValidationError` | `validation_error` | `input.validation_failed` at INFO, field names only |
 | Starlette `HTTPException` 404 / 405, JSON decode errors, body size, media type | `not_found`, `method_not_allowed`, `malformed_request`, `payload_too_large`, `unsupported_media_type` | Access line only |
 | `DependencyUnavailable` | `service_unavailable` | `dependency.unavailable` at ERROR, no stack trace |
+| `TransactionAborted` | `internal_error`, never retried by the API | `error.unhandled` at ERROR with stack trace (redacted) |
 | Any other `Exception` | `internal_error` | `error.unhandled` at ERROR with stack trace (redacted) |
 
 The handler never raises. If rendering the problem fails, it returns a minimal static 500 body.
@@ -213,8 +225,18 @@ Ownership failures answer 404, but the service still knows the object exists, so
 | Raised in the task | Result | Logged as |
 | --- | --- | --- |
 | `DomainError`, `AccessError` | Business outcome recorded; task ends normally, no retry | The audit event (`payment.mismatch`, `payment.unknown`, ...) |
-| `retryable=True` (`DependencyUnavailable`) and the transient driver errors listed per task | `autoretry_for`, `retry_backoff=True`, `retry_jitter=True`, `max_retries` from `05-async.md` | `task.retry_scheduled` at WARNING |
+| `retryable=True` (`DependencyUnavailable`, `TransactionAborted`) and the transient driver errors listed per task | `autoretry_for`, `retry_backoff=True`, `retry_jitter=True`, `max_retries` from `05-async.md` | `task.retry_scheduled` at WARNING |
 | Out of retries, or any other exception | Message rejected without requeue → `dlx` → `dead_letter` | `task.failed` at ERROR with stack trace (Celery `task_failure` signal) |
+
+PostgreSQL aborts a transaction with SQLSTATE `40P01` (`deadlock_detected`) or `40001`
+(`serialization_failure`) to resolve a lock cycle or a serialization conflict; nothing it wrote
+was committed. The repository translates both into `TransactionAborted` (principle 6). In every
+Celery task it is retryable: the whole task reruns with its normal backoff and `max_retries`,
+which is safe because every task is idempotent, so a `process_payment` that loses such a race is
+applied on a later attempt instead of leaving an approved payment unconfirmed. In the API it
+stays unmapped and is never retried: the lock order in `05-async.md` is designed to rule out
+cycles, so a deadlock in a request handler means a bug, and it must surface as 500
+`internal_error` with its ERROR log and stack trace rather than be hidden by a retry.
 
 Celery acknowledges failed `acks_late` tasks by default, which would bypass the dead-letter exchange.
 `task_acks_on_failure_or_timeout=False` makes a failed task's message be rejected instead, so it

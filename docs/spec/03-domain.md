@@ -1,6 +1,7 @@
 # 03 · Domain model
 
-Ten PostgreSQL tables and four DynamoDB tables. PostgreSQL stores everything involving money or
+Ten PostgreSQL tables in the MVP (twelve from iteration 2, which adds `identity_verifications` and
+`queue_entries`) and four DynamoDB tables. PostgreSQL stores everything involving money or
 capacity; DynamoDB stores high-write, key-accessed data.
 
 ## Class diagram
@@ -14,6 +15,9 @@ classDiagram
     str email
     str identity_hash
     datetime created_at
+    str dni_hash "iteration 2"
+    str dni_suffix "iteration 2"
+    datetime identity_verified_at "iteration 2"
   }
   class Event {
     uuid id
@@ -86,6 +90,21 @@ classDiagram
     uuid staff_id
   }
   Event "1" --> "*" EventStaff : door staff
+  class IdentityVerification {
+    uuid id
+    uuid user_id
+    VerificationStatus status
+    str provider_ref
+    str dni_hash
+  }
+  class QueueEntry {
+    uuid event_id
+    str identity_hash
+    datetime joined_at
+    int position
+  }
+  User "1" --> "*" IdentityVerification : iteration 2
+  Event "1" --> "*" QueueEntry : iteration 2
 ```
 
 ## PostgreSQL tables
@@ -96,16 +115,18 @@ Identity provider identifiers never become keys (ADR 0010). The session token's 
 
 | Table | Columns | Constraints and indexes |
 | --- | --- | --- |
-| `users` | `id`, `auth_issuer` (≤ 255), `auth_subject` (≤ 255), `email` (≤ 254, lower-cased and NFC), `identity_hash`, `created_at`, `updated_at` | Unique (`auth_issuer`, `auth_subject`): both stored exactly as received (case-sensitive text), never parsed as UUIDs, never used as foreign keys and never logged in clear (S-28); `email` unique; `identity_hash` = HMAC of the canonical email (S-22), unique together with `auth_issuer` (`uq_users_issuer_identity`: a second account of the same person gets 403 `identity_conflict`, S-22), fixed at provisioning; `created_at` drives the account-age rule. Provisioned on the first authenticated request from the token's `email` claim (F0); `email` and `identity_hash` never change afterwards; roles come from the token, not the table |
-| `events` | `id`, `organizer_id` → users, `title` (≤ 120), `description` (≤ 4000), `city` (≤ 80), `venue` (≤ 120), `starts_at`, `status`, `poster_key` null, `version` int default 1, `on_sale_at` null, `queue_enabled` bool default false, `admission_rate_per_min` default 60, `prequeue_minutes` default 30, `min_account_age_hours` default 24, `created_at`, `updated_at` | `status` in (`DRAFT`, `PUBLISHED`, `CANCELLED`); index (`status`, `starts_at`); `CHECK (on_sale_at IS NULL OR on_sale_at < starts_at)`; `version` increments on every change (edit, poster, publish) and orders search indexing; `starts_at` and `on_sale_at` are immutable once `PUBLISHED` (QR tokens embed the start time); `on_sale_at` null means on sale from publication. The iteration 2 queue columns exist from the first migration but stay at their defaults in the MVP |
+| `users` | `id`, `auth_issuer` (≤ 255), `auth_subject` (≤ 255), `email` (≤ 254, lower-cased and NFC), `identity_hash`, `created_at`, `updated_at` | Unique (`auth_issuer`, `auth_subject`): both stored exactly as received (case-sensitive text), never parsed as UUIDs, never used as foreign keys and never logged in clear (S-28); `email` unique; `identity_hash` = HMAC of the canonical email (S-22), unique together with `auth_issuer` (`uq_users_issuer_identity`: a second account of the same person gets 403 `identity_conflict`, S-22), fixed at provisioning; `created_at` is informational only: the waiting room measures the identity cutoff from `identity_verified_at`, never from `created_at` (ADR 0014). Iteration 2 adds `dni_hash` (null, unique `uq_users_dni_hash`; HMAC of the normalised DNI with `dni_pepper`, S-29), `dni_suffix` (char 3, null; last 3 digits, printed masked on tickets) and `identity_verified_at` (null), all three set together by an approved verification and never changed afterwards; `CHECK` that the three are all null or all set. The DNI itself is never stored. Provisioned on the first authenticated request from the token's `email` claim (F0); `email` and `identity_hash` never change afterwards; roles come from the token, not the table |
+| `events` | `id`, `organizer_id` → users, `title` (≤ 120), `description` (≤ 4000), `city` (≤ 80), `venue` (≤ 120), `starts_at`, `status`, `poster_key` null, `version` int default 1, `on_sale_at` null, `queue_enabled` bool default false, `admission_rate_per_min` default 60, `prequeue_minutes` default 30, `created_at`, `updated_at`; iteration 2 adds `queue_drawn_at` null and `identity_lead_hours` int default 24 | `status` in (`DRAFT`, `PUBLISHED`, `CANCELLED`); index (`status`, `starts_at`); `CHECK (on_sale_at IS NULL OR on_sale_at < starts_at)`; `version` increments on every change (edit, poster, publish) and orders search indexing; `starts_at` and `on_sale_at` are immutable once `PUBLISHED` (QR tokens embed the start time); `on_sale_at` null means on sale from publication. `on_sale_at`, `queue_enabled`, `admission_rate_per_min` and `prequeue_minutes` exist from the first migration (Day 2) and stay at their defaults in the MVP; `queue_drawn_at` and `identity_lead_hours` arrive with an iteration 2 migration, together with `CHECK (identity_lead_hours >= 0)` and `CHECK (NOT queue_enabled OR on_sale_at IS NOT NULL)`. `queue_drawn_at` is written only by the draw (F8, S-30); `identity_lead_hours`, like `on_sale_at`, is immutable once `PUBLISHED`; the identity cutoff is `on_sale_at - identity_lead_hours` (S-21) |
 | `ticket_types` | `id`, `event_id` → events, `name` (≤ 80), `price_cents`, `capacity`, `sold` default 0, `held` default 0 | `CHECK (price_cents BETWEEN 0 AND 100000000)`, `CHECK (capacity BETWEEN 1 AND 10000)`, `CHECK (sold >= 0 AND held >= 0 AND sold + held <= capacity)`; at most 10 ticket types per event (service rule); created and deleted only while the event is `DRAFT` |
-| `reservations` | `id`, `buyer_id`, `event_id`, `status`, `expires_at`, `total_cents`, `idempotency_key` (≤ 64 chars), `idempotency_fingerprint` (char 64), `created_at`, `updated_at` | `status` in (`HELD`, `CONFIRMED`, `EXPIRED`, `CANCELLED`); `expires_at = min(created_at + 10 min, events.starts_at)`; unique (`buyer_id`, `idempotency_key`); `idempotency_fingerprint` = hex SHA-256 of the canonical request (`event_id` plus items sorted by `ticket_type_id`, compact JSON), never sent to clients; partial unique (`buyer_id`, `event_id`) `WHERE status = 'HELD'`; index (`status`, `expires_at`) |
+| `reservations` | `id`, `buyer_id`, `event_id`, `status`, `expires_at`, `total_cents`, `idempotency_key` (≤ 64 chars), `idempotency_fingerprint` (char 64), `created_at`, `updated_at`; iteration 2 adds `admission_jti` uuid null | `status` in (`HELD`, `CONFIRMED`, `EXPIRED`, `CANCELLED`); `expires_at = min(created_at + 10 min, events.starts_at)`; unique (`buyer_id`, `idempotency_key`); `idempotency_fingerprint` = hex SHA-256 of the canonical request (`event_id` plus items sorted by `ticket_type_id`, compact JSON), never sent to clients; partial unique (`buyer_id`, `event_id`) `WHERE status = 'HELD'`; index (`status`, `expires_at`); `admission_jti` (iteration 2 migration) is the `jti` of the admission token the reservation consumed, never returned by the API, with partial unique `uq_reservations_admission_jti` `WHERE admission_jti IS NOT NULL`: each token is used by one reservation at most, also after a Redis restart (S-21) |
 | `reservation_items` | `reservation_id`, `ticket_type_id`, `quantity`, `unit_price_cents` | PK (`reservation_id`, `ticket_type_id`); `CHECK (quantity BETWEEN 1 AND 6)`; the sum of quantities per reservation is at most 6 (service rule, F1) |
 | `payments` | `id`, `reservation_id`, `provider_ref`, `status`, `amount_cents`, `currency`, `payment_fingerprint` null, `raw_payload` jsonb null, `created_at`, `updated_at` | `provider_ref` unique (generated by `new_id()` at checkout); `status` in (`PENDING`, `APPROVED`, `REJECTED`, `REFUNDED`); `CHECK (currency = 'ARS')`; partial unique (`reservation_id`) `WHERE status = 'PENDING'` (`uq_payments_reservation_pending`: checkout is idempotent, F2); `payment_fingerprint` and `raw_payload` are written by `process_payment` from the webhook; `raw_payload` never returned by the API; index (`payment_fingerprint`) for the per-payment-method limit |
 | `tickets` | `id`, `reservation_id`, `ticket_type_id`, `holder_id`, `jti`, `pdf_key` null, `status`, `issued_at` null | `jti` unique and never returned by the API; `status` in (`PENDING_PDF`, `ISSUED`, `VOID`); `VOID` is used only from iteration 2 (CU-16) |
 | `event_staff` | `event_id` → events, `email_normalized`, `staff_id` null → users, `granted_by`, `created_at`, `synced_at` null | PK (`event_id`, `email_normalized`); email lower-cased and NFC-normalised; `staff_id` filled when the user exists or first signs in; `synced_at` set once the `door_access` item is written (a row with `staff_id` and no `synced_at` is retried, F6); at most 20 rows per event |
 | `outbox_events` | `id`, `type`, `payload` jsonb, `correlation_id` uuid null, `created_at`, `published_at` null, `attempts` | Partial index on `created_at` where `published_at IS NULL` |
 | `processed_tasks` | `task_key` PK, `processed_at` | Idempotency ledger for Celery tasks |
+| `identity_verifications` (iteration 2) | `id`, `user_id` → users, `status`, `reason` null, `provider_ref`, `dni_hash`, `dni_suffix`, `created_at`, `decided_at` null | `status` in (`PENDING`, `APPROVED`, `REJECTED`), terminal once decided; `reason` is an internal code (`mismatch`, `unreadable`, `dni_already_bound`), never returned by the API; `provider_ref` unique (generated by `new_id()` when the verification starts); partial unique (`user_id`) `WHERE status = 'PENDING'` (`uq_identity_verifications_user_pending`: one verification in progress per user, F9); `dni_hash` and `dni_suffix` keep what the user submitted until the decision, because the DNI itself is never stored (S-29) |
+| `queue_entries` (iteration 2) | `event_id` → events, `identity_hash`, `joined_at`, `position` int null, `admission_jti` uuid null, `admission_issued_at` null | PK (`event_id`, `identity_hash`): one entry per identity and event; source of truth of the waiting room (S-21, S-30), the Redis sorted set is a cache rebuilt from it (F8); `joined_at` from the database clock (`clock_timestamp()`) under the waiting-room advisory lock; `position` 0..n-1 written once by the draw for entries with `joined_at < on_sale_at`, null for late entries, which rank by `joined_at` behind every drawn one; partial unique (`event_id`, `position`) `WHERE position IS NOT NULL`; `CHECK (position >= 0)`; `admission_jti` and `admission_issued_at` are set together, once, by the token issue (`UPDATE ... WHERE admission_jti IS NULL`, F8 step 7), never returned by the API, and both null or both set (`CHECK`); a rejoin, allowed only when the token expired and no reservation carries its `jti`, sets `position = NULL`, a new `joined_at` and both admission columns to null in one transaction (no `DELETE`, so S-11 grants are unchanged) |
 
 ## Reservation state machine
 

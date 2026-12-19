@@ -13,23 +13,23 @@ are generated from.
 | --- | --- | --- | --- |
 | `POST /api/v1/auth/dev-token` | none, `local` only | CU-01 | Body `{email, groups}` (`groups` ⊆ `["organizer"]`); returns an HS256 access token with the claims in Authentication. Not registered in `aws` |
 | `GET /api/v1/me` | authenticated | CU-01 | `{id, email, roles}` of the caller (provisioned by `get_current_user` if new, F0); repeats the pending door-assignment check idempotently |
-| `POST /api/v1/events` | organizer | CU-02 | Body `{title, description, city, venue, starts_at, on_sale_at?}` (`starts_at` in the future, `on_sale_at < starts_at`); creates `DRAFT` |
-| `PATCH /api/v1/events/{id}` | organizer (owner) | CU-02 | `DRAFT`: `title`, `description`, `city`, `venue`, `starts_at`, `on_sale_at`. `PUBLISHED`: `title`, `description`, `city`, `venue` only (409 `event_not_editable` for the dates); emits `EventUpdated` when published |
+| `POST /api/v1/events` | organizer | CU-02 | Body `{title, description, city, venue, starts_at, on_sale_at?}` (`starts_at` in the future, `on_sale_at < starts_at`); creates `DRAFT`. From iteration 2 also `queue_enabled?` and `identity_lead_hours?` (0–720, default 24): `queue_enabled` defaults to `true` when `on_sale_at` is set, unless sent as `false`; `queue_enabled = true` without `on_sale_at`, or an identity cutoff (`on_sale_at - identity_lead_hours`) that is not in the future, answers 422 `validation_error` (S-21) |
+| `PATCH /api/v1/events/{id}` | organizer (owner) | CU-02 | `DRAFT`: `title`, `description`, `city`, `venue`, `starts_at`, `on_sale_at` (from iteration 2 also `queue_enabled` and `identity_lead_hours`, with the same rules as on create). `PUBLISHED`: `title`, `description`, `city`, `venue` only (409 `event_not_editable` for the dates, `queue_enabled` and `identity_lead_hours`); emits `EventUpdated` when published |
 | `POST /api/v1/events/{id}/ticket-types` | organizer (owner) | CU-02 | Body `{name, price_cents, capacity}`; only while `DRAFT`; at most 10 per event |
 | `DELETE /api/v1/events/{id}/ticket-types/{ticket_type_id}` | organizer (owner) | CU-02 | Only while `DRAFT`; 204 |
 | `POST /api/v1/events/{id}/poster-upload` | organizer (owner) | CU-03 | Presigned POST, see F7 |
 | `POST /api/v1/events/{id}/poster-confirm` | organizer (owner) | CU-03 | Magic-byte validation, see F7 |
-| `POST /api/v1/events/{id}/publish` | organizer (owner) | CU-04 | |
+| `POST /api/v1/events/{id}/publish` | organizer (owner) | CU-04 | From iteration 2, a queued event whose identity cutoff has passed answers 422 `event_not_publishable` with reason `identity_cutoff_passed` |
 | `GET /api/v1/events/search?q=&city=&from=&to=&page=` | public | CU-05 | `q` ≤ 100 chars, `page` ≤ 50, page size 20 |
-| `GET /api/v1/events/{id}` | public | CU-05 | Published events only; availability per ticket type; cached |
+| `GET /api/v1/events/{id}` | public | CU-05 | Published events only; availability per ticket type; cached. From iteration 2, queued events also expose `queue_enabled`, `on_sale_at` and `identity_cutoff_at` |
 | `GET /api/v1/organizer/events` | organizer | CU-02 | Own events, any status, paginated |
 | `GET /api/v1/organizer/events/{id}` | organizer (owner) | CU-02 | Full detail in any status, with ticket types (read from PostgreSQL, never from the search index) |
 | `GET /api/v1/organizer/events/{id}/stats` | organizer (owner) | CU-02 (MVP dashboard) | Sold, held, revenue per ticket type, from PostgreSQL; CU-12 adds the CSV in iteration 2 |
 | `PUT /api/v1/organizer/events/{id}/door-staff` | organizer (owner) | CU-15 | Body `{email}`; always 202 with the same body (F6) |
 | `DELETE /api/v1/organizer/events/{id}/door-staff/{email}` | organizer (owner) | CU-15 | 204, also for unknown emails; 503 if the DynamoDB revocation fails (fail closed, F6) |
 | `GET /api/v1/organizer/events/{id}/door-staff` | organizer (owner) | CU-15 | Emails and `created_at` only; never whether the account exists or the assignment is active |
-| `POST /api/v1/events/{id}/queue` | authenticated, account age, Turnstile | CU-17 (iteration 2) | Body `{turnstile_token}`; 202 with position |
-| `GET /api/v1/events/{id}/queue/me` | authenticated | CU-17 (iteration 2) | `{position, admitted, retry_after_s, admission_token?, sold_out}` |
+| `POST /api/v1/events/{id}/queue` | authenticated, DNI verified before the event's cutoff, Turnstile | CU-17 (iteration 2) | Body `{turnstile_token}`; 202 `{status, opens_at}` with `status` in `waiting_for_draw`, `drawing`, `queued`; never a position (the schema has no such field); joining twice answers the same; 403 `identity_verification_required` or `identity_verified_too_late` (with `cutoff_at`); see F8 |
+| `GET /api/v1/events/{id}/queue/me` | authenticated | CU-17 (iteration 2) | `{status, position?, retry_after_s, admission_token?, reservation_id?, sold_out}` with `status` in `waiting_for_draw`, `drawing`, `queued`, `admitted`, `admission_used`, `admission_expired`; `position` only from `queued`; `admission_token` only with `admitted` (the same token on every poll); `reservation_id` only with `admission_used` while that reservation is `HELD`; 404 `not_found` when the caller has not joined |
 | `POST /api/v1/reservations` | authenticated | CU-06 | Header `Idempotency-Key` required (1–64 chars; same key and body → 200 with the stored reservation, same key and different body → 422 `idempotency_key_reused`); from iteration 2, `X-Admission-Token` for queued events and `X-Human-Token` when risk requires it |
 | `GET /api/v1/reservations/{id}` | buyer (owner) | CU-06 | Includes `expires_at` and `server_time` |
 | `DELETE /api/v1/reservations/{id}` | buyer (owner) | CU-06 | Cancels a `HELD` reservation; counts as an abandonment (S-23) |
@@ -37,6 +37,11 @@ are generated from.
 | `GET /api/v1/fake-gateway/payments/{id}` | buyer (owner), `fake_gateway_enabled` | CU-07 | Payment summary and the four test cards |
 | `POST /api/v1/fake-gateway/payments/{id}/decision` | buyer (owner), `fake_gateway_enabled` | CU-07 | Body `{decision: "approve"|"reject", test_card}`; 202; 409 `payment_not_pending` |
 | `POST /api/v1/webhooks/payments` | timestamp + HMAC | CU-07 | 202 after a valid signature; no auth dependency and no IP bucket; see F2 |
+| `POST /api/v1/me/identity-verification` | authenticated | CU-18 (iteration 2) | Body `{dni}` (digits only after removing dots and spaces, 7–8 digits, else 422 `validation_error`); 201 `{verification_id, redirect_url}`; 409 `identity_verification_pending` or `identity_already_verified`; see F9 |
+| `GET /api/v1/me/identity-verification` | authenticated | CU-18 (iteration 2) | `{status: "none"\|"pending"\|"approved"\|"rejected", dni_suffix?}` for the caller's latest verification; `dni_suffix` only when approved; a rejection never carries a reason (S-29) |
+| `GET /api/v1/fake-kyc/sessions/{id}` | user (owner), `fake_kyc_enabled` | CU-18 (iteration 2) | Masked DNI, status and the four test outcomes |
+| `POST /api/v1/fake-kyc/sessions/{id}/decision` | user (owner), `fake_kyc_enabled` | CU-18 (iteration 2) | Body `{outcome: "approve"\|"reject_mismatch"\|"reject_unreadable"\|"manual_review"}`; 202; 409 `identity_verification_not_pending` |
+| `POST /api/v1/webhooks/identity` | timestamp + HMAC | CU-18 (iteration 2) | Same rules as the payment webhook with `kyc_webhook_hmac_secrets`; 202; see F9 |
 | `GET /api/v1/me/tickets` | authenticated | CU-09 | |
 | `GET /api/v1/tickets/{id}/download-url` | holder | CU-09 | Presigned GET, 5 min, `Content-Disposition: attachment`; 409 while `PENDING_PDF` |
 | `GET /api/v1/me/notifications` | authenticated | CU-10 | Reads DynamoDB by the caller's `users.id` |
@@ -117,8 +122,10 @@ No Lambda calls back into the API: everything a Lambda needs travels in its even
 | Authenticated `GET` | 120/min | 240/min |
 | Public `GET` (search, event detail) | — | 120/min |
 | `PUT /organizer/events/{id}/door-staff` | 30/hour per organizer | 60/hour |
+| `POST /me/identity-verification` (iteration 2) | 3/day | 60/min |
+| `GET /events/{id}/queue/me` (iteration 2) | 6/min | 240/min |
 | `POST /auth/dev-token` (`local`) | — | 30/min |
-| Webhook, health | none (HMAC or exempt) | none |
+| Webhooks (payments; identity from iteration 2), health | none (HMAC or exempt) | none |
 
 ## Error format
 
@@ -148,7 +155,8 @@ Unhandled exceptions answer 500 `internal_error` with only `type`, `title`, `sta
 - Poster URLs are relative (`/` + `poster_key`, served by CloudFront under `/posters/*`, F7).
 - Every response, including errors, includes `X-Request-ID` (generated by the API, never taken from the client) for log correlation (`14-logging.md`).
 - Never return `jti`, `raw_payload`, presigned upload policies after use, other users' emails, or
-  `auth_issuer` / `auth_subject` of anyone.
+  `auth_issuer` / `auth_subject` of anyone. From iteration 2, never return a DNI, `dni_hash` or a
+  verification `reason`; `dni_suffix` only to its owner.
 
 ## GraphQL (iteration 2)
 

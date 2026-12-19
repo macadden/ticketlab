@@ -121,7 +121,7 @@ The primary control is an allow-list of keys; pattern redaction is defence in de
 
 | Class | Items | Rule |
 | --- | --- | --- |
-| Never | `Authorization` header and every token (session JWT, ticket QR JWT, admission token, dev token, Turnstile token), `jti`, presigned URLs and POST policies, HMAC signatures and webhook bodies, `X-Origin-Verify`, secrets and DSNs, passwords, `raw_payload`, request and response bodies, query strings, emails, names, event titles, descriptions, search text and any other user-written text, exception messages from database drivers | Not logged in any form |
+| Never | `Authorization` header and every token (session JWT, ticket QR JWT, admission token, dev token, Turnstile token), `jti`, presigned URLs and POST policies, HMAC signatures and webhook bodies, `X-Origin-Verify`, secrets and DSNs, passwords, `raw_payload`, request and response bodies, query strings, emails, names, event titles, descriptions, search text and any other user-written text, exception messages from database drivers; from iteration 2, national ID numbers (DNI) in any form, including `dni_hash` and `dni_suffix` | Not logged in any form |
 | Only as a keyed hash | Client IP (`ip_hash`), JA4 fingerprint, email (as `identity_hash`, first 12 hex characters), `payment_fingerprint`, `Idempotency-Key`, the token's `iss` + `sub` (`subject_hash`) | HMAC with `identity_pepper` and a domain prefix (`ip:`, `ja4:`, `pf:`, `idem:`, `sub:`); never a plain SHA-256 of a low-entropy value |
 | Allowed | UUIDs of users, events, ticket types, reservations, payments, tickets (not `jti`); `provider_ref`; status values; quantities and `*_cents` amounts; route templates; error codes; task and queue names; `kid`; durations; counts | Logged as needed |
 
@@ -222,6 +222,15 @@ WARNING keeps its meaning.
 | `identity.rejected` | WARNING | failure | `pre_signup`: identity already registered or disposable domain; `reason`; never the email |
 | `identity.registered` | INFO | success | `post_confirmation` wrote the `identities` item after the email was verified; `identity_hash` only |
 | `identity.duplicate_confirmed` | WARNING | failure | `post_confirmation` found the identity already registered (race between two variants of one email); the API refuses the second account at provisioning |
+| `identity.verification_started` | INFO | success | Iteration 2, F9 step 2; `resource_id` is the verification id; never the DNI, `dni_hash` or `dni_suffix` |
+| `identity.webhook_accepted` | INFO | success | Iteration 2, F9 step 5: identity webhook signature valid, task enqueued |
+| `identity.verified` | INFO | success | Iteration 2, F9 step 6: DNI bound to the account |
+| `identity.verification_rejected` | WARNING | failure | Iteration 2, F9 step 6; `reason` `mismatch`, `unreadable` or `dni_already_bound` (internal only, the user sees a generic rejection). Distinct from `identity.rejected`, which is the `pre_signup` email check |
+| `identity.verification_unknown` | WARNING | failure | Iteration 2: identity webhook for an unknown `provider_ref` |
+| `queue.joined` | INFO | success | Iteration 2, F8 step 3; field `late` (`true` when `joined_at >= on_sale_at`); never a position |
+| `queue.rejoined` | INFO | success | Iteration 2, F8 step 9: an unused admission token expired, the identity moved to the back and its entry's admission columns were cleared |
+| `admission.issued` | INFO | success | Iteration 2, F8 step 7: the first admission token of a queue entry was issued; never the token or its `jti` |
+| `queue.drawn` | INFO | success | Iteration 2, F8 step 4; `actor_type` `system`, `resource_id` the event id, `count` |
 | `role.granted` (sec `privilege_permissions_changed`) | WARNING | success | `scripts/grant_organizer.py`; WARNING on purpose, privilege changes are always reviewed |
 
 ### Security failures (audit)
@@ -231,12 +240,12 @@ WARNING keeps its meaning.
 | `auth.token_rejected` | INFO when `reason` is `missing` or `expired`; WARNING for `signature`, `algorithm`, `claims`, `token_use`, `email_claim`, `subject_format` | failure | `TokenVerifier` refused a token (ASVS 16.3.1). Login itself is Cognito's and is not logged by the API |
 | `authz.denied` (sec `authz_fail`) | WARNING | failure | Role missing, or the object exists and belongs to someone else (the client still gets 404); `checkin` without `door_access` (ASVS 16.3.2) |
 | `origin.rejected` | WARNING | failure | Missing or wrong `X-Origin-Verify` (S-01) |
-| `webhook.signature_invalid` | WARNING | failure | `reason` `stale` or `mismatch`; the client sees only `invalid_signature` (S-03) |
+| `webhook.signature_invalid` | WARNING | failure | `reason` `stale` or `mismatch`; field `webhook` (`payments`, or `identity` from iteration 2); the client sees only `invalid_signature` (S-03, S-29) |
 | `rate_limit.exceeded` (sec `excess_rate_limit_exceeded`) | WARNING | failure | GCRA bucket full; field `bucket` = `identity` or `ip` (S-05) |
 | `abandonment.blocked` | WARNING | failure | S-23 penalty active |
 | `idempotency.key_reused` | WARNING | failure | Same key, different request (`15-errors.md`) |
 | `input.validation_failed` (sec `input_validation_fail`) | INFO | failure | 422; field names only, never values |
-| `admission.rejected`, `risk.scored`, `human_verification.failed` | WARNING (`risk.scored` INFO below threshold) | failure / success | Iteration 2 (S-21, S-24, S-25); signals as hashes |
+| `admission.rejected`, `risk.scored`, `human_verification.failed` | WARNING (`risk.scored` INFO below threshold) | failure / success | Iteration 2 (S-21, S-24, S-25); signals as hashes; `admission.rejected` reasons include `identity_unverified`, `identity_verified_too_late` (S-29), `token_used`, `token_expired` and `token_superseded` |
 
 ### Workers and events
 
@@ -250,6 +259,7 @@ WARNING keeps its meaning.
 | `outbox.publish_failed` | ERROR | error | `attempts` increased |
 | `outbox.backlog_stale` | CRITICAL | error | Oldest unpublished row older than 5 minutes |
 | `stock.drift_corrected` | WARNING | success | `reconcile_stock` found Redis different from PostgreSQL; `ticket_type_id`, `delta` |
+| `queue.cache_rebuilt` | WARNING | success | Iteration 2: `queue_drawn_at` was set but `wr:{event_id}:drawn` was missing (Redis restarted, or the draw died after committing), so the sorted set was rebuilt from `queue_entries` (F8); `count` |
 | `reservation.sweep_enqueued` | INFO | success | `sweep_expired_reservations` found overdue `HELD` rows; `count` (only when not zero). A non-zero count means countdown messages are being lost or delayed |
 | `event.schema_invalid` | WARNING | failure | Lambda received an event with the wrong `source` or detail schema (S-13) |
 | `notification.stored`, `notification.duplicate` | INFO | success | `notifications` Lambda |
@@ -274,8 +284,11 @@ WARNING keeps its meaning.
   `app/infrastructure/logging/events.py`. In `aws` an unknown key is dropped; with
   `settings.log_strict=True` (always on in tests) it raises.
 - `redact` replaces, in every string value including stack traces: JWTs (`eyJ...`), `Bearer ` values,
-  emails, `X-Amz-Signature`/`X-Amz-Credential` query parameters, `sha256=<hex>` signatures and the
-  current `X-Origin-Verify` values, with `[REDACTED:<kind>]`.
+  emails, `X-Amz-Signature`/`X-Amz-Credential` query parameters, `sha256=<hex>` signatures, the
+  current `X-Origin-Verify` values and, from iteration 2, DNI-shaped numbers (7 or 8 digits, with
+  or without dots, as a whole token) with `[REDACTED:<kind>]` (S-26). The DNI pattern may also
+  catch other 7–8 digit numbers inside strings; that over-redaction is accepted, because amounts
+  and counts are logged as numbers, not strings. `log_vectors.json` gains DNI vectors.
 - Audit goes through the `AuditTrail` port (`app/ports/audit.py`) with one method,
   `record(event: AuditEvent) -> None`. `AuditEvent` and the `AuditAction`, `ActorType`, `Outcome`
   enums live in `app/domain/audit.py`. `StructlogAuditTrail` writes to `ticketlab.audit`;

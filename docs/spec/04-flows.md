@@ -1,6 +1,6 @@
 # 04 · Flows
 
-Nine flows (F0 to F8) cover the general use case. F0 resolves who is calling; F1 and F2 are the technical core: concurrency, the timer
+Ten flows (F0 to F9) cover the general use case and iteration 2's waiting room and identity check. F0 resolves who is calling; F1 and F2 are the technical core: concurrency, the timer
 and idempotency. Security controls are referenced by their IDs in `11-security.md`.
 
 ## Happy path: reserve → pay → issue
@@ -83,8 +83,13 @@ Every authenticated request, local or AWS, follows the same steps; only the toke
    same way after reading the winner's row.
 2. GCRA rate limits in Redis: 5 per minute per identity and 20 per minute per client IP, as independent buckets (S-05).
 3. Anti-bot chain (`12-bot-defense.md`): MVP checks that no abandonment penalty is active (S-23).
-   Iteration 2 adds a valid single-use `X-Admission-Token` for queued events (S-21) and the `RiskPolicy`
-   score, which may require `X-Human-Token` (S-24, S-25).
+   Iteration 2 adds, for queued events only, a DNI verified before the event's cutoff (403
+   `identity_verification_required` or `identity_verified_too_late`, S-29) and a valid single-use
+   `X-Admission-Token` (S-21), plus the `RiskPolicy` score, which may require `X-Human-Token` (S-24, S-25).
+   `AdmissionGuard` checks the token's signature, `typ`, `sub` (the caller's `users.id`), `evt` and
+   `exp`, that its `jti` equals the caller's `queue_entries.admission_jti`, and that no reservation
+   already carries that `jti`, so a replay is refused before it touches stock (403
+   `admission_required`).
 4. Request validation: 1 to 6 items, distinct `ticket_type_id`s, each quantity 1 to 6 and a total of
    at most 6 (422 `validation_error`); every ticket type belongs to the event (422
    `unknown_ticket_type`). Items are processed sorted by `ticket_type_id` everywhere (Lua keys,
@@ -98,16 +103,35 @@ Every authenticated request, local or AWS, follows the same steps; only the toke
 7. One PostgreSQL transaction (the source of truth for every limit):
    1. `SELECT pg_advisory_xact_lock(hashtextextended(:event_id || ':' || :identity_hash, 0))`
       serialises reservations of the same identity for the same event, whatever account they use.
-   2. Identity limit: the sum of `reservation_items.quantity` over this identity's reservations for
+   2. `SELECT id FROM reservations WHERE buyer_id = :buyer_id AND event_id = :event_id AND status = 'HELD' FOR UPDATE`.
+      A returned row answers 409 `reservation_already_active` before any ticket type is touched. If
+      an expiry, a cancellation or a payment confirmation is changing that reservation, this waits
+      for it while holding only the advisory lock, which none of them takes; at READ COMMITTED the
+      row is then re-read and, no longer `HELD`, not returned. Why this step exists: without it, the
+      insert in step 7.5 found the old reservation in `uq_reservations_buyer_event_held` while another
+      transaction was changing it, and PostgreSQL made the insert wait for that transaction while F1
+      held the ticket-type rows that transaction needed next, a deadlock (ticket types before
+      reservation, the reverse of the order in `05-async.md`). After this step no `HELD` reservation
+      of this buyer and event exists until F1 commits (only F1 creates one, and a buyer always has
+      the same identity, so the advisory lock serialises it); the partial unique index stays as the
+      last barrier and never makes step 7.5 wait.
+      For a queued event (iteration 2) the step then locks the caller's `queue_entries` row
+      `FOR SHARE` and re-checks that its `admission_jti` still equals the token's `jti` (403
+      `admission_required` if a rejoin reset it), so a reservation and a rejoin of the same entry
+      never both succeed (F8 step 9).
+   3. Identity limit: the sum of `reservation_items.quantity` over this identity's reservations for
       the event with status `HELD` or `CONFIRMED`, plus the requested total, must be at most 6 (422
       `ticket_limit_exceeded`).
-   3. For each item, in `ticket_type_id` order:
+   4. For each item, in `ticket_type_id` order:
       `UPDATE ticket_types SET held = held + :q WHERE id = :id AND event_id = :event AND sold + held + :q <= capacity RETURNING price_cents`.
       A missing row means no capacity: roll back and answer 409 `stock_unavailable`.
-   4. Insert `reservations` (`HELD`, `expires_at = min(now + 10 min, starts_at)`) and
+   5. Insert `reservations` (`HELD`, `expires_at = min(now + 10 min, starts_at)`) and
       `reservation_items` with the price read from the database (never from the client). The partial
-      unique index turns a second active reservation of the same buyer into 409
-      `reservation_already_active`.
+      unique index, the last barrier behind step 7.2, turns a second active reservation of the same
+      buyer into 409 `reservation_already_active`. For a queued event the reservation stores the token's `jti` in
+      `admission_jti`; `uq_reservations_admission_jti` turns a concurrent replay into 403
+      `admission_required`. A rollback for any other reason (no stock, limits) leaves the token
+      unused, so it stays valid until it expires.
 8. After commit, enqueue `expire_reservation(reservation_id)` with `countdown` = seconds until
    `expires_at` (at most 600).
 9. Return 201 with the reservation, `expires_at` and `server_time` (the front computes the countdown
@@ -162,9 +186,14 @@ The partial unique index makes the "one active reservation" rule hold under conc
    `process_payment(provider_ref, status, amount_cents, currency, payment_fingerprint)` on the
    `payments` queue.
 5. `process_payment` validates the payload into a domain `PaymentResult` (anti-corruption layer) and,
-   in one transaction, locks the payment row, then the reservation row (always in that order), and
-   decides:
-   - payment unknown → audit `payment.unknown` and stop;
+   in one transaction, takes its locks in the order of `05-async.md` (advisory lock first, then rows):
+   1. Read the payment and its reservation without locks, only to learn `event_id`, which never changes
+      once the reservation exists (`payment_fingerprint` comes in the task arguments). Payment unknown
+      → audit `payment.unknown` and stop.
+   2. `SELECT pg_advisory_xact_lock(hashtextextended(:event_id || ':' || :payment_fingerprint, 0))`.
+   3. Lock the payment row, then the reservation row; the confirming branch then updates the ticket
+      types in `ticket_type_id` order.
+   4. Re-check every state condition under the locks (the read in step 5.1 may be stale) and decide:
    - payment already `APPROVED`, `REJECTED` or `REFUNDED` → no-op (`task.noop`);
    - `status = rejected` → payment `REJECTED` (`payment.rejected`); the reservation stays `HELD` and the
      buyer may check out again until it expires;
@@ -172,8 +201,7 @@ The partial unique index makes the "one active reservation" rule hold under conc
      - `amount_cents` or `currency` differ from the payment → payment `REFUNDED`, outbox
        `PaymentRefunded`, audit `payment.mismatch` (S-03);
      - reservation not `HELD` or `now >= expires_at` → payment `REFUNDED`, outbox `PaymentRefunded`;
-     - take `pg_advisory_xact_lock(hashtextextended(:event_id || ':' || :payment_fingerprint, 0))`;
-       if the units of `CONFIRMED` reservations of this event paid with an `APPROVED` payment carrying
+     - under the advisory lock taken in step 5.2, if the units of `CONFIRMED` reservations of this event paid with an `APPROVED` payment carrying
        the same fingerprint, plus this reservation's units, exceed 6 → payment `REFUNDED`, outbox
        `PaymentRefunded`, audit `payment.limit_exceeded` (S-22); the reservation stays `HELD` until
        it expires;
@@ -191,7 +219,9 @@ The partial unique index makes the "one active reservation" rule hold under conc
    claims `iss="ticketlab"`, `aud="ticketlab-door"`, `sub=ticket_id`, `evt=event_id`, `jti`, `iat`,
    `exp = starts_at + 12 h`. No personal data in the token (S-14).
 3. Render the PDF with `qrcode` + `reportlab`: event title, venue, city, start time, ticket type,
-   ticket id and the holder's email (the ticket is bound to that account, business rule 14). Every
+   ticket id and the holder's email (the ticket is bound to that account, business rule 14); from
+   iteration 2, also the masked DNI `**.***.123` built from `users.dni_suffix`, only when the holder
+   has verified their DNI (S-29). The QR token never carries either. Every
    user-supplied string goes through `xml.sax.saxutils.escape` before reaching a `Paragraph`; no
    `<img>` or links built from data (S-04). Upload to `tickets/{event_id}/{ticket_id}.pdf`
    (deterministic key).
@@ -301,13 +331,150 @@ Camera access requires a secure context: HTTPS (the CloudFront domain) or `local
 
 ## F8 · Virtual waiting room (CU-17, iteration 2)
 
-1. The event page shows "Join the queue" when `queue_enabled` and `now >= on_sale_at - prequeue_minutes`.
-   The front renders the Turnstile widget and calls `POST /api/v1/events/{id}/queue` with the token.
-2. The chain checks account age (≥ `min_account_age_hours`), validates Turnstile with `siteverify`, applies
-   `RiskPolicy`, and runs `ZADD NX` with a random score before `on_sale_at` or `1 + epoch_ms` after.
-   Answer 202 `{position, retry_after_s}`; joining twice returns the existing position.
-3. The front polls `GET /api/v1/events/{id}/queue/me` every `retry_after_s` seconds. The API computes
-   `admitted = floor(minutes since on_sale_at × admission_rate_per_min)` and compares it with `ZRANK`.
-4. When admitted, the response carries the admission token (10 min, single use), issued once per identity.
-5. The front goes to the event page and reserves with `X-Admission-Token` (F1 step 3).
-6. Sold-out events answer `{sold_out: true}` and stop the polling.
+Pre-queue lottery drawn at `on_sale_at` (S-21, S-30, ADR 0013). `queue_entries` in PostgreSQL is the
+source of truth; the Redis sorted set `wr:{event_id}:queue` is a cache for `ZRANK` and polling that
+can be rebuilt from it at any time.
+
+1. The event page shows "Join the queue" when `queue_enabled` and `now >= on_sale_at - prequeue_minutes`,
+   and shows the identity cutoff (`identity_cutoff_at`) with a link to `/me/identity` while the caller
+   has no verified DNI. The front renders the Turnstile widget and calls
+   `POST /api/v1/events/{id}/queue` with the token.
+2. Checks, in order: `IdentityLevelGuard` (DNI verified, else 403 `identity_verification_required`),
+   `IdentityCutoffGuard` (`identity_verified_at <= identity_cutoff_at`, else 403
+   `identity_verified_too_late` with `cutoff_at`), Turnstile `siteverify` (S-25), `RiskPolicy` (S-24),
+   the pre-queue window (409 `event_not_on_sale` before it) and not sold out.
+3. Join: one PostgreSQL transaction at READ COMMITTED.
+   1. `SELECT pg_advisory_xact_lock_shared(hashtextextended('wr:' || :event_id, 0))`.
+   2. `INSERT INTO queue_entries (event_id, identity_hash, joined_at) VALUES (:event_id, :identity_hash, clock_timestamp()) ON CONFLICT (event_id, identity_hash) DO NOTHING`.
+      `clock_timestamp()` is read after the lock is held; `now()` would be the transaction start,
+      which can be earlier. One clock, the database's, decides who is in the draw.
+   3. Commit. Then, only for a late entry (`joined_at >= on_sale_at`), `ZADD GT` its score (step 5) to
+      `wr:{event_id}:queue`. An entry dated before `on_sale_at` writes nothing to Redis: it has no
+      position until the draw.
+
+   Answer 202 `{status, opens_at}` with `opens_at = on_sale_at` and `status` computed as in step 6,
+   never with a token. The response schema has no position field. Joining twice inserts nothing and
+   gets the same answer. Audit `queue.joined`.
+4. Draw: the Beat task `draw_due_queues` (every 10 s) lists, without locks, the events with
+   `queue_enabled`, `PUBLISHED`, `on_sale_at <= now()` and `queue_drawn_at IS NULL`, and runs the
+   `DrawWaitingRoom` service once per event, in one transaction at READ COMMITTED:
+   1. `SELECT pg_advisory_xact_lock(hashtextextended('wr:' || :event_id, 0))` (exclusive). It waits for
+      the joins in flight; a join that arrives later waits for the draw, so its `clock_timestamp()` is
+      after `on_sale_at` and it is a late entry.
+   2. `SELECT ... FROM events WHERE id = :event_id AND queue_drawn_at IS NULL FOR NO KEY UPDATE`. No row
+      means another run already drew this event: stop.
+   3. In a new statement, `SELECT identity_hash FROM queue_entries WHERE event_id = :event_id AND joined_at < :on_sale_at`.
+   4. Shuffle the list in Python with `secrets.SystemRandom().shuffle()`, write `position` 0..n-1 and
+      `events.queue_drawn_at = clock_timestamp()`, and commit. Audit `queue.drawn` (`count`).
+   5. After the commit, load the Redis cache (step 5).
+
+   Why READ COMMITTED: each statement sees every row committed before it started, so the read in
+   step 4.3 includes the joins that committed while step 4.1 was waiting. Under REPEATABLE READ or
+   SERIALIZABLE the snapshot is taken at the first statement, the lock call itself, before it waits,
+   and those joins would be missed: the same race again. PostgreSQL's default is READ COMMITTED; the
+   join and the draw must never raise it.
+
+   Why the advisory lock comes first and the event row is locked `FOR NO KEY UPDATE`: the insert into
+   `queue_entries` checks its foreign key with `FOR KEY SHARE` on the event row. A draw that held
+   `FOR UPDATE` on that row while waiting for the advisory lock, and a join that held the advisory
+   lock in shared mode while waiting for the row, would wait on each other; PostgreSQL detects that
+   deadlock and aborts one of them, which is still a failure. Taking the advisory lock first follows
+   the lock order in `05-async.md`, and `FOR NO KEY UPDATE` does not conflict with `FOR KEY SHARE`.
+
+   The draw is never scheduled with a Celery countdown: `on_sale_at` can be days away, far beyond
+   RabbitMQ's acknowledgement timeout (`05-async.md`).
+5. Redis cache. Every score is derived from `queue_entries`: a drawn entry scores its `position`; a
+   late entry scores `LATE_BASE + microseconds from on_sale_at to joined_at`, with
+   `LATE_BASE = 10**12`, above any possible draw size, so every late entry ranks behind every drawn
+   one. Equal scores are ordered by member (`identity_hash`), the same way on every rebuild. Every
+   write is `ZADD GT` (a score can only move up), so writes commute and can be repeated safely.
+   Loading the cache: `SET lock:wr:{event_id}:load <token> NX EX 30`, `ZADD GT` every entry in batches,
+   then `SET wr:{event_id}:drawn <queue_drawn_at epoch ms>`; the queue keys expire when the event ends.
+   The draw loads the cache right after its commit; any request that finds `queue_drawn_at` set but
+   `wr:{event_id}:drawn` missing (Redis restarted, or the draw died after committing) runs the same
+   load and logs `queue.cache_rebuilt`. A caller that does not get the load lock answers `drawing`
+   with a short `retry_after_s`. The 30 s expiry keeps a crashed loader from blocking the queue, and a
+   second load running in parallel is harmless.
+6. The front polls `GET /api/v1/events/{id}/queue/me` every `retry_after_s` seconds. `status` is
+   `waiting_for_draw` before `on_sale_at`; `drawing` from `on_sale_at` until the draw is committed and
+   the cache loaded; then `queued` with `position = ZRANK`, or `admitted` when
+   `ZRANK < floor((now - queue_drawn_at) / 60 s * admission_rate_per_min)`. A caller with an entry in
+   `queue_entries` but missing from the sorted set (the process died between the commit and its
+   `ZADD`) is re-added from the row before answering; a caller with no entry gets 404 `not_found`.
+   Once admitted, the entry's token decides the status: `admitted` with the token while it is valid
+   and unused; `admission_used` once a reservation carries its `jti`, with `reservation_id` while that
+   reservation is `HELD` (the front goes to it) and otherwise no token (the turn is over);
+   `admission_expired` when it expired unused (the front offers to rejoin, step 9).
+7. Admission token (S-21). The first `queue/me` that finds the caller admitted runs
+   `UPDATE queue_entries SET admission_jti = :new_jti, admission_issued_at = now() WHERE event_id = :event_id AND identity_hash = :identity_hash AND admission_jti IS NULL RETURNING admission_jti, admission_issued_at`
+   (audit `admission.issued`). The token is built from the row: `jti = admission_jti`,
+   `iat = admission_issued_at`, `exp = iat + 10 min`, HS256 with `admission_secret`. It is therefore
+   deterministic: a caller who polls again, for example after a lost response, or whose concurrent
+   poll's update returned no row, reads the stored values and gets the same token, so nothing burns
+   the turn. One entry has at most one token at a time.
+8. The front goes to the event page and reserves with `X-Admission-Token` (F1 steps 3 and 7).
+9. Rejoin. Allowed only when the entry's token has expired and no reservation carries its `jti`. A
+   token whose reservation later expired or was cancelled does not qualify: the identity had its
+   turn, the abandonment penalty (S-23) covers that case, and allowing it would make "reserve and let
+   it expire" a free way back into the queue. `POST /queue` from such an identity runs one
+   transaction at READ COMMITTED:
+   1. The shared waiting-room advisory lock, as in a join.
+   2. `SELECT ... FROM queue_entries WHERE event_id = :event_id AND identity_hash = :identity_hash FOR UPDATE`;
+      it waits for a reservation in flight that holds the row `FOR SHARE` (F1 step 7.2).
+   3. In a new statement, re-check that the token expired and that no reservation carries its `jti`.
+      If either fails, nothing changes and the answer is the same as joining twice.
+   4. `UPDATE` the row: `position = NULL`, `joined_at = clock_timestamp()`, `admission_jti = NULL`,
+      `admission_issued_at = NULL`; commit; audit `queue.rejoined`.
+
+   After the commit, `ZADD GT` moves the entry to the back. When its turn comes again, step 7 issues
+   one new token; the old token stays rejected because its `jti` no longer matches the entry. There is
+   no cap on rejoins: going to the back is the cost. A reservation and a rejoin of the same entry
+   never both succeed: whichever locks the row first wins, and the other sees its result.
+10. Sold-out events answer `{sold_out: true}` and stop the polling.
+
+## F9 · Verify national ID (CU-18, iteration 2)
+
+A simulated identity provider behind `fake_kyc_enabled`, built like the fake payment gateway (S-29,
+ADR 0014). The DNI is never stored in clear, logged or put in a URL.
+
+1. On `/me/identity` the buyer enters the DNI; the front calls `POST /api/v1/me/identity-verification`
+   with `{dni}`. The request model normalises it to digits only (dots and spaces removed) and requires
+   7 or 8 digits (422 `validation_error`). The caller gets 409 `identity_already_verified` when already
+   verified and 409 `identity_verification_pending` while a verification is `PENDING` (the partial
+   unique index `uq_identity_verifications_user_pending` settles a double click). Rate limit: 3 per day
+   per identity.
+2. The service computes `dni_hash = HMAC-SHA256(dni_pepper, dni)` and `dni_suffix` (last 3 digits),
+   inserts `identity_verifications` (`PENDING`, `provider_ref = new_id()`), calls
+   `IdentityVerifier.start_verification(user_id, dni)` and answers 201 with the `VerificationSession`
+   `{verification_id, redirect_url: "/fake-kyc/{verification_id}"}`. Audit `identity.verification_started`.
+3. The fake page `/fake-kyc/:sessionId` reads `GET /api/v1/fake-kyc/sessions/{id}` (owner only) and
+   shows the masked DNI and four named test outcomes: `approve`, `reject_mismatch`,
+   `reject_unreadable` and `manual_review`. `POST /api/v1/fake-kyc/sessions/{id}/decision` with
+   `{outcome}` (409 `identity_verification_not_pending` unless `PENDING`) enqueues
+   `send_fake_kyc_webhook(verification_id, outcome)` with a 2–5 s random countdown and answers 202.
+4. `send_fake_kyc_webhook` posts to `POST /api/v1/webhooks/identity` through the Compose network
+   (`settings.internal_api_url`), never through CloudFront, with body
+   `{"provider_ref", "status": "approved"|"rejected"|"manual_review", "reason": "mismatch"|"unreadable"|null}`
+   and the same `X-Signature-Timestamp` and `X-Signature` headers as F2 step 3, computed with the
+   current `kyc_webhook_hmac_secrets` value. It also sends `X-Origin-Verify` and `Host: api`.
+5. The webhook route works like F2 step 4: no authentication dependency and no IP bucket; 401
+   `invalid_signature` when the signature matches none of the active secrets or the timestamp is more
+   than 300 s away, verified over the raw body before parsing. Otherwise it stores nothing, answers
+   202, enqueues `process_identity_result(provider_ref, status, reason)` on `default` and audits
+   `identity.webhook_accepted`.
+6. `process_identity_result` validates the payload into a domain `IdentityResult` (anti-corruption
+   layer) and, in one transaction, locks the verification row and then the user row:
+   - unknown `provider_ref` → audit `identity.verification_unknown` and stop;
+   - verification not `PENDING` → no-op (`task.noop`);
+   - `manual_review` → stays `PENDING` (`task.noop`); the fake page can still decide it later;
+   - `rejected` → `REJECTED` with reason `mismatch` or `unreadable` and `decided_at`; audit
+     `identity.verification_rejected`;
+   - `approved` → if another user already holds the same `dni_hash`, or `uq_users_dni_hash` refuses
+     the update because two approvals raced (caught in a savepoint), `REJECTED` with reason
+     `dni_already_bound`, audited as `identity.verification_rejected`; otherwise set `users.dni_hash`,
+     `users.dni_suffix` and `users.identity_verified_at = now()`, mark the verification `APPROVED` with
+     `decided_at`, and audit `identity.verified`.
+7. The front polls `GET /api/v1/me/identity-verification`: `{status: "none"|"pending"|"approved"|"rejected", dni_suffix?}`
+   for the caller's latest verification (`dni_suffix` only when approved). A rejection never says why,
+   so the endpoint cannot reveal that a DNI is already registered (S-29). After a rejection the buyer
+   may start again, within the rate limit.

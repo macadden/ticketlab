@@ -14,7 +14,7 @@ spec in the same change as the code.
 
 | File | Read it before working on |
 | --- | --- |
-| `docs/spec/01-product.md` | Use cases CU-01..CU-17, authorisation model, business rules, MVP vs iteration 2 |
+| `docs/spec/01-product.md` | Use cases CU-01..CU-18, authorisation model, business rules, MVP vs iteration 2 |
 | `docs/spec/02-architecture.md` | Module boundaries, ports and adapters, local vs AWS mapping |
 | `docs/spec/03-domain.md` | Entities, state machine, PostgreSQL and DynamoDB schemas |
 | `docs/spec/04-flows.md` | Reserve, pay, issue tickets, door check-in, publish/search, door staff, poster upload |
@@ -24,7 +24,7 @@ spec in the same change as the code.
 | `docs/spec/08-aws.md` | AWS Free plan constraints, services, secrets, cost guardrails |
 | `docs/spec/09-roadmap.md` | Day-by-day plan, iteration 2, scenario tests, definition of done |
 | `docs/spec/10-design.md` | Patterns in use and rejected, SOLID rules, dependency rule |
-| `docs/spec/11-security.md` | Threat model, controls S-01..S-28, baseline rules, accepted risks |
+| `docs/spec/11-security.md` | Threat model, controls S-01..S-30, baseline rules, accepted risks |
 | `docs/spec/12-bot-defense.md` | Waiting room, identity limits, abandonment, risk policy, Turnstile |
 | `docs/spec/13-runtime.md` | Python 3.14 risk register R-01..R-06, version floors, guard tests, dependency and vulnerability watch |
 | `docs/spec/14-logging.md` | Log streams, levels, info/OK/error outcomes, line schema, event catalogue, redaction, correlation, retention, alerting |
@@ -67,7 +67,7 @@ Defined on Day 1 (see `09-roadmap.md`); keep them working.
 8. **Two kinds of JWT.** Cognito session tokens (`RS256`, JWKS, `iss`, `client_id`, `token_use`) and ticket QR tokens (`EdDSA`, `typ=tl-ticket+jwt`, `iss=ticketlab`, `aud=ticketlab-door`, `kid`). Algorithms are always fixed. Never share keys, verifiers or claim handling between them.
 9. **Python quality.** Type hints everywhere, `mypy --strict` on `app/`, ruff for lint and format, no bare `except`, no `print` (structured logging as in `docs/spec/14-logging.md`).
 10. **TypeScript quality.** Strict mode, no `any`, API types generated from OpenAPI and never written by hand.
-11. **Tests ship with the code.** Every endpoint, task and Lambda handler gets tests; every port gets a contract test over both adapters. The eleven MVP scenario tests in `09-roadmap.md` must stay green.
+11. **Tests ship with the code.** Every endpoint, task and Lambda handler gets tests; every port gets a contract test over both adapters. The twelve MVP scenario tests in `09-roadmap.md` must stay green.
 12. **Security baseline.** Every object access checks ownership or assignment (404 otherwise). Request models use `extra="forbid"` and bounded fields. Never log tokens, QR payloads, presigned URLs or personal data. Never render untrusted HTML; escape user text before ReportLab and CSV. Purchase limits count per identity and payment method, never per account. Users are `users.id` (UUIDv7); the token's (`iss`, `sub`) only resolves them (F0 in `04-flows.md`) and is never a key, a foreign key, a log field or an account-linking rule by email (S-28). Cite the control ID (S-xx in `11-security.md`) in code comments and tests that implement it.
 13. **Logs and errors.** Every state change logs its success ("OK") audit event, every refused security-relevant action its failure event, and every unexpected error exactly one ERROR with the stack trace (`14-logging.md`). Errors are specific `TicketLabError` classes with stable codes rendered as problem details: no generic messages, no internal details, fail closed (`15-errors.md`). Logs, event names, error titles and details are in English.
 

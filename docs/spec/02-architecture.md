@@ -92,6 +92,7 @@ publisher that calls Lambda modules) run the blocking call in a worker thread wi
 | `TokenVerifier` | Verify session JWTs and return a `Principal` (`issuer`, `subject`, `email`, `email_verified`, `groups`) | `DevTokenVerifier` (HS256, `iss = urn:ticketlab:dev`) | `CognitoTokenVerifier` (RS256, JWKS) |
 | `TicketSigner` | Sign QR tokens | Ed25519 key from `.env` | Ed25519 key from Secrets Manager |
 | `PaymentGateway` | Start a payment, return redirect URL | Fake gateway router | Same fake gateway |
+| `IdentityVerifier` (iteration 2) | `start_verification(user_id, dni) -> VerificationSession` (`{verification_id, redirect_url}`); the result arrives through the signed identity webhook (F9) | `FakeIdentityVerifier` (`/fake-kyc` router, only with `fake_kyc_enabled`) | Same fake provider; a real provider adapter is future work |
 | `AuditTrail` | Record audit events (`14-logging.md`) | `StructlogAuditTrail` (stdout) | `StructlogAuditTrail` (stdout → CloudWatch through `awslogs`) |
 
 ## Local execution of the Lambda handlers

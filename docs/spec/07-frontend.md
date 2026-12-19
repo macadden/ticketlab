@@ -8,14 +8,16 @@ There is no native mobile app: every screen is responsive (mobile first, works a
 | Screen | Route | Role | What it demonstrates |
 | --- | --- | --- | --- |
 | Catalogue and search | `/` | public | RTK Query with arguments, debounced search, loading and empty states |
-| Event detail | `/events/:id` | public | Poster from CloudFront, quantity selector with availability |
+| Event detail | `/events/:id` | public | Poster from CloudFront, quantity selector with availability; from iteration 2, for queued events, the identity cutoff ("Verificá tu DNI antes del <fecha>") with a link to `/me/identity` |
 | Checkout with countdown | `/checkout/:reservationId` | buyer | `checkout` slice with `expiresAt` and the server clock offset (`server_time`), 409 handling, expired reservation state, cancel button |
 | Fake gateway | `/fake-gateway/:paymentId` | buyer | Approve or reject the payment |
 | My tickets | `/me/tickets` | buyer | Polls every 3 s (up to 2 minutes) until the PDF is ready; download by navigating to the presigned URL (`window.location.assign`), never `fetch` |
 | Notifications | bell in the header | any | Polls every 15 s; unread counter |
 | Organizer dashboard | `/organizer`, `/organizer/events/new`, `/organizer/events/:id` | organizer | Forms with react-hook-form + zod; presigned POST upload + confirm; publish; stats |
 | Door staff | `/organizer/events/:id/door` | organizer | Assign and remove door staff by email; the message is identical whether or not the account exists, and the list shows emails only (no "active" state) |
-| Waiting room (iteration 2) | `/events/:id/queue` | buyer | Turnstile widget, position and estimate, polling at the server's `retry_after_s`, stores the admission token in memory only |
+| Waiting room (iteration 2) | `/events/:id/queue` | buyer | Turnstile widget; `waiting_for_draw` (draw time), `drawing`, then position and estimate once `queued`; polling at the server's `retry_after_s`; stores the admission token in memory only; `identity_verification_required` and `identity_verified_too_late` (with `cutoff_at`) lead to `/me/identity` or explain the cutoff; `admission_used` goes to the checkout of `reservation_id` while it is held, and otherwise shows that the turn was used ("Ya usaste tu turno para este evento") with no way back into the queue; `admission_expired` offers to rejoin at the back ("Tu turno venció. Podés volver a la fila") |
+| Identity verification (iteration 2) | `/me/identity` | buyer | Enter the DNI (digits only), start the verification, then show its status (pending, approved with the masked DNI, or a generic rejection with a retry) |
+| Fake identity provider (iteration 2) | `/fake-kyc/:sessionId` | buyer | The four test outcomes (`approve`, `reject_mismatch`, `reject_unreadable`, `manual_review`); only with `fake_kyc_enabled` |
 | Door scanner | `/door` | assigned door staff | Pick an assigned event (`GET /me/door-events`, which also completes the staff member's `door_access` sync), camera QR reading with the `Html5Qrcode` core class (not `Html5QrcodeScanner`, whose built-in UI injects inline styles that the CSP blocks), manual entry fallback, large green/red result with text |
 | Dev login | `/dev-login` | — | Local mode only: pick an email and roles, gets a dev token |
 
@@ -68,7 +70,8 @@ There is no native mobile app: every screen is responsive (mobile first, works a
 - Links built from data must be validated to `https:`; external links use `rel="noopener noreferrer"`.
 - The app must run under the CSP in `11-security.md`: no inline scripts or `<style>` blocks; from
   iteration 2 the only third-party host is `challenges.cloudflare.com` for Turnstile (script and frame).
-- Turnstile tokens and admission tokens are sent once and never stored outside memory.
+- Turnstile tokens and admission tokens are sent once and never stored outside memory. The DNI
+  lives only in the form state until it is sent, never in storage, URLs or logs (iteration 2).
 - Never log tokens or put them in URLs.
 
 ## Development setup

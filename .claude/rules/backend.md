@@ -50,7 +50,7 @@ Spec: `docs/spec/02-architecture.md`, `03-domain.md`, `04-flows.md`, `05-async.m
 - Request bodies over 64 KB answer 413 `payload_too_large`; bodies other than `application/json` answer 415.
 - `POST /api/v1/reservations` requires the `Idempotency-Key` header; a missing key is a 400.
 - Webhooks verify timestamp (±300 s) and HMAC over `timestamp.raw_body` against the active secrets before parsing the body, then answer 202. `process_payment` checks amount and currency (S-03).
-- `RequestContextMiddleware` (pure ASGI, outermost) sets the request id and writes the access log. Dependency order on every route: request id → `X-Origin-Verify` (aws) → rate limit → authentication → role → ownership. Reservation routes add `AbandonmentGuard` in the MVP; iteration 2 adds `AccountAgeGuard → AdmissionGuard → RiskGuard` on queue and reservation routes.
+- `RequestContextMiddleware` (pure ASGI, outermost) sets the request id and writes the access log. Dependency order on every route: request id → `X-Origin-Verify` (aws) → rate limit → authentication → role → ownership. Reservation routes add `AbandonmentGuard` in the MVP; iteration 2 adds, for queued events only, `IdentityLevelGuard → IdentityCutoffGuard → AdmissionGuard → AbandonmentGuard → RiskGuard (→ HumanChallenge)` on queue and reservation routes (`12-bot-defense.md`).
 - Rate limits use the GCRA Lua script with independent buckets per identity and per IP; never a combined key.
 - Limits and Redis keys use `identity_hash`, not `user_id`.
 - `AwsInfrastructure` sets `docs_url=None`, `openapi_url=None` and never mounts dev routes (`/auth/dev-token`, `/dev/checkin`) or the local Lambda runner; the fake gateway is mounted only when `fake_gateway_enabled` (`10-design.md`).
@@ -82,7 +82,7 @@ Spec: `docs/spec/02-architecture.md`, `03-domain.md`, `04-flows.md`, `05-async.m
 - `tests/security/`: one test per applicable S-xx control.
 - `tests/logging/`: the logging tests in `14-logging.md`, marked `@pytest.mark.logging` (registered in `pyproject.toml`) and protected like the security tests.
 - Use factories for test data; no shared mutable fixtures between tests.
-- The eleven MVP scenario tests carry `@pytest.mark.scenario` (registered in `pyproject.toml`), so `uv run pytest -m scenario` runs exactly them. The Python 3.14 guard tests in `tests/runtime/` carry `@pytest.mark.runtime` (also registered) and are listed in `docs/spec/13-runtime.md`.
+- The twelve MVP scenario tests carry `@pytest.mark.scenario` (registered in `pyproject.toml`), so `uv run pytest -m scenario` runs exactly them. The Python 3.14 guard tests in `tests/runtime/` carry `@pytest.mark.runtime` (also registered) and are listed in `docs/spec/13-runtime.md`.
 
 ## boto3 (AWS adapters)
 

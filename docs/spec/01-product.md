@@ -17,6 +17,7 @@ domain, no native mobile app: every screen is a responsive web page.
 | Buyer | Searches events, reserves, pays, downloads tickets |
 | Door staff | Any user an organizer assigns to a specific event; validates its tickets |
 | Fake payment gateway | External system simulated in-app; calls back through a signed webhook |
+| Fake identity provider (iteration 2) | External system simulated in-app that verifies a buyer's national ID (DNI); calls back through a signed webhook |
 | Clock | Celery Beat schedules |
 
 Authorisation model:
@@ -47,7 +48,8 @@ Authorisation model:
 | CU-13 | Buyer | Query the catalogue through GraphQL | Strawberry in FastAPI | Iteration 2 |
 | CU-14 | Organizer | Automatic poster thumbnail | S3 event → Lambda (Pillow) | Iteration 2 |
 | CU-16 | Organizer | Cancel a published event | Outbox, revocation in `checkins`, simulated refunds | Iteration 2 |
-| CU-17 | Buyer | Join the virtual waiting room of a high-demand event | Redis sorted set, Turnstile, admission token, risk policy | Iteration 2 |
+| CU-17 | Buyer | Join the virtual waiting room of a high-demand event: a lottery drawn at `on_sale_at` among those who joined before it | PostgreSQL `queue_entries` with a Redis sorted-set cache, Celery Beat draw, Turnstile, admission token, risk policy | Iteration 2 |
+| CU-18 | Buyer | Verify my national ID (DNI), required to join a waiting room | Simulated provider behind a flag, HMAC-signed webhook, idempotent Celery task, keyed DNI hash | Iteration 2 |
 
 ## General use case: "Attend an event"
 
@@ -73,13 +75,20 @@ test.
 9. Only staff assigned to an event may validate its tickets.
 10. In the MVP a published event cannot be cancelled; CU-16 adds cancellation in iteration 2.
 11. The limit of 6 tickets per event counts per identity (normalised email) and per payment method, not per account.
-12. From iteration 2, for queued events only callers with a valid admission token can reserve, and accounts must be at least 24 hours old.
+12. From iteration 2, events with `on_sale_at` use the waiting room by default (the organizer may turn
+    it off). To join it, a buyer needs a DNI verified (CU-18) before the event's cutoff, `on_sale_at`
+    minus `identity_lead_hours` (24 by default; the organizer may raise it), which the event page
+    shows. Everyone who joins before `on_sale_at` gets a place by lottery drawn at `on_sale_at`;
+    later arrivals queue behind them in arrival order. Only callers with a valid admission token can
+    reserve a queued event. Account age plays no part.
 13. Two abandoned reservations (expired, or cancelled by the buyer) in one event block that identity
     from reserving in that event for 30 minutes. Counting cancellations closes the "hold for 9 minutes,
     cancel, repeat" loophole.
 14. Tickets are bound to the buyer's account (`holder_id`) and there is no transfer feature. The PDF
-    prints the holder's email; checking a person's ID against it at the door is a venue procedure that
-    the MVP does not automate (accepted risk in `11-security.md`).
+    prints the holder's email and, from iteration 2, the masked DNI (`**.***.123`) when the holder has
+    verified it; checking a person's ID against it at the door is a venue procedure that the system
+    does not automate (accepted risk in `11-security.md`). A verified DNI is bound to one account and
+    never changes.
 15. An approved payment that cannot be applied (reservation no longer `HELD` or expired, amount or
     currency mismatch, payment-method limit exceeded) is refunded (simulated), never kept.
 16. A published event's `starts_at` and `on_sale_at` cannot change in the MVP (issued QR codes embed
@@ -91,5 +100,6 @@ Security requirements for every use case are in `11-security.md`.
 
 ## Out of scope
 
-Native mobile apps, real payment providers, seat maps, refunds requested by buyers, email or SMS
+Native mobile apps, real payment providers, real identity verification (KYC) providers, correcting
+a verified DNI, seat maps, refunds requested by buyers, email or SMS
 delivery (notifications are an in-app inbox), custom domains, multi-tenancy.

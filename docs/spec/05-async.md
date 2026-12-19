@@ -30,7 +30,9 @@ business logic of its own (`10-design.md`).
   final failure reject the message without requeue so it reaches `dead_letter`. An integration test
   asserts that a task failing after its last retry lands in `dead_letter`.
 - RabbitMQ's default consumer acknowledgement timeout is 30 minutes; countdowns stay well below it
-  (the longest is 10 minutes). Never schedule countdowns of hours.
+  (the longest is 10 minutes). Never schedule countdowns of hours. Work due at a far date, such as
+  the waiting-room draw at `on_sale_at` (iteration 2), is found by a Beat task that polls for it
+  (`draw_due_queues`), never by a countdown set at publication.
 
 ## Queues and workers
 
@@ -54,12 +56,15 @@ land in queue `dead_letter`, bound to exchange `dlx`, for inspection in the mana
 | --- | --- | --- | --- | --- |
 | `expire_reservation(reservation_id)` | default | countdown until `expires_at` after reserving; `sweep_expired_reservations` | 3, exponential | Acts only if status is `HELD` and `expires_at <= now`; `HELD` but early → re-enqueue with the remaining seconds |
 | `sweep_expired_reservations()` | default | Beat, every 60 s | none (next run retries) | Only enqueues `expire_reservation` for `HELD` rows with `expires_at < now - 30 s` (limit 500 per run) |
-| `process_payment(provider_ref, status, amount_cents, currency, payment_fingerprint)` | payments | Webhook | 5, exponential | Payment terminal status; row locks payment → reservation; advisory lock per (event, fingerprint) |
+| `process_payment(provider_ref, status, amount_cents, currency, payment_fingerprint)` | payments | Webhook | 5, exponential | Payment terminal status; advisory lock per (event, fingerprint), then row locks payment → reservation, with every state condition re-checked under them (F2) |
 | `generate_ticket_pdf(ticket_id)` | tickets | Reservation confirmed | 3 | Only if `PENDING_PDF`; deterministic S3 key |
 | `send_fake_webhook(payment_id, decision, test_card)` | default | Fake gateway decision | 3 | Deduplicated downstream by `process_payment` |
 | `relay_outbox()` | default | Beat, every 10 s | none (next run retries) | `published_at` + `FOR UPDATE SKIP LOCKED`, batches of 100 in `created_at` order |
 | `reconcile_stock()` | default | Beat, every 5 min | none | Recomputes from PostgreSQL |
 | `daily_sales_report()` (iteration 2) | default | Beat, 03:00 UTC | 2 | Overwrites the day's CSV |
+| `draw_due_queues()` (iteration 2) | default | Beat, every 10 s | none (next run retries) | Per event: exclusive waiting-room advisory lock, then `queue_drawn_at IS NULL` re-checked under `FOR NO KEY UPDATE`; the Redis load is `ZADD GT` from `queue_entries`, so a rerun after a crash only reloads (F8) |
+| `send_fake_kyc_webhook(verification_id, outcome)` (iteration 2) | default | Fake identity provider decision | 3 | Deduplicated downstream by `process_identity_result` |
+| `process_identity_result(provider_ref, status, reason)` (iteration 2) | default | Identity webhook | 5, exponential | Verification must be `PENDING`; `provider_ref` unique; row locks verification → user (F9) |
 | `noop()` | default | Tests and manual checks only (never Beat, never the API) | none | No state: it only runs the dependency check (`SELECT 1`, Redis `PING`, broker connect) |
 
 `noop` is a verification task for the async execution model (ADR 0011), not a business task. It
@@ -67,14 +72,82 @@ exists to prove, with a real prefork worker, that each child process builds its 
 async engine and Redis client in `worker_process_init` and runs an async call through them. It
 contains no business logic and calls no service.
 
+`draw_due_queues` is thin (ADR 0011): it lists the due events without locks and runs the
+`DrawWaitingRoom` service once per event through the worker's `asyncio.Runner`. The transaction,
+its isolation level and its lock order are in F8 (`04-flows.md`) and below.
+
 `expire_reservation` sets `EXPIRED`, decrements `ticket_types.held` and writes outbox
 `ReservationExpired` in one transaction; after commit it releases the Redis stock and increments
 `abandon:{event_id}:{identity_hash}` (S-23), all only when the guard passes. A buyer cancellation
 (`DELETE /reservations/{id}`) does the same releases and the same increment (F1 in `04-flows.md`).
 
-Locks are always taken in the same order to avoid deadlocks: payment → reservation → ticket types in
-`ticket_type_id` order. Advisory locks (per identity and event in F1, per fingerprint and event in
-F2) are transaction-scoped (`pg_advisory_xact_lock`) and taken before any row lock.
+Locks are always taken in the same order to avoid deadlocks: payment → reservation → (iteration 2)
+`queue_entries` → ticket types in `ticket_type_id` order; from iteration 2, identity verification → user (F9). Advisory locks (per
+identity and event in F1, per fingerprint and event in F2, per event for the waiting room in F8) are
+transaction-scoped and always taken before any row lock, with no exceptions. When the key needs data
+from a row, the transaction reads it first without a lock, only if it cannot change (F2 reads
+`event_id`), and re-checks every state condition once the row locks are held.
+
+| Advisory lock | Key | Mode | Taken by | Then |
+| --- | --- | --- | --- | --- |
+| Purchase limit per identity (F1) | `hashtextextended(:event_id \|\| ':' \|\| :identity_hash, 0)` | exclusive (`pg_advisory_xact_lock`) | `POST /reservations` | the buyer's `HELD` reservation `FOR UPDATE` (a returned row answers 409 `reservation_already_active`) → (queued events, iteration 2) the caller's `queue_entries` row `FOR SHARE` → ticket types in `ticket_type_id` order → insert `reservations` |
+| Purchase limit per payment method (F2) | `hashtextextended(:event_id \|\| ':' \|\| :payment_fingerprint, 0)` | exclusive (`pg_advisory_xact_lock`) | `process_payment`, after reading `event_id` without locks | payment row → reservation row → ticket types in `ticket_type_id` order; every state condition re-checked under the locks |
+| Waiting room per event (F8, iteration 2) | `hashtextextended('wr:' \|\| :event_id, 0)` | shared (`pg_advisory_xact_lock_shared`) for join and rejoin; exclusive (`pg_advisory_xact_lock`) for the draw | `POST /queue`, `DrawWaitingRoom` | join: insert the `queue_entries` row; rejoin: that row `FOR UPDATE`, then its update; draw: event row `FOR NO KEY UPDATE`, then `queue_entries` rows |
+
+Key spaces: the waiting-room key hashes a string that starts with `wr:`, while the purchase-limit
+keys hash strings that start with an event UUID, so the two families never share a key; they could
+only meet through a 64-bit hash coincidence, which at worst serialises two unrelated transactions.
+
+Isolation level: transactions that rely on an advisory lock to see rows committed by others (F1,
+F2, and the waiting-room join and draw in F8) run at READ COMMITTED, PostgreSQL's default, and read
+those rows in a statement after the lock call. Under REPEATABLE READ or SERIALIZABLE the snapshot
+is taken at the first statement, the lock call itself, before it waits, so rows committed during
+the wait would be invisible. Never raise their isolation level.
+
+The draw locks the event row with `FOR NO KEY UPDATE`, never `FOR UPDATE`. If the draw used
+`FOR UPDATE`, a join holding the shared advisory lock would wait for that row (its insert into
+`queue_entries` checks the foreign key with `FOR KEY SHARE`, which `FOR UPDATE` blocks) while the
+draw waited for the exclusive advisory lock; PostgreSQL would detect that deadlock and abort one
+transaction (F8). `FOR NO KEY UPDATE` does not conflict with `FOR KEY SHARE`, so the cycle cannot
+form.
+
+Reservation order (F1), checked pair by pair for cycles:
+
+- Reservation: identity advisory lock → the buyer's `HELD` reservation `FOR UPDATE` → (queued
+  events) its `queue_entries` row `FOR SHARE` → ticket types in `ticket_type_id` order → insert.
+- `expire_reservation` and the buyer cancellation: the reservation row → ticket types in
+  `ticket_type_id` order.
+- `process_payment`: fingerprint advisory lock → payment row → reservation row → ticket types in
+  `ticket_type_id` order.
+
+No pair waits on the other in opposite orders. A reservation waits for another transaction's
+reservation row only in step 7.2, when it holds nothing but its identity advisory lock, which
+expiry, cancellation and payment never take. Once past step 7.2 it holds ticket types but waits
+for no reservation row: the buyer has no `HELD` reservation left for the unique index to wait on,
+and the advisory lock keeps a second reservation of the same buyer out. Expiry, cancellation and
+payment may then wait for its ticket types, which it releases at commit. Reservations of
+different buyers lock ticket types in the same order, and the waiting-room transactions below
+never lock reservations or ticket types.
+
+Waiting-room order (iteration 2), checked pair by pair for cycles:
+
+- Reservation for a queued event (F1): identity advisory lock → the buyer's `HELD` reservation
+  `FOR UPDATE` → the caller's `queue_entries` row `FOR SHARE` → ticket types in `ticket_type_id`
+  order → insert `reservations`. So `queue_entries`
+  always comes before ticket types.
+- Join: waiting-room advisory lock (shared) → insert into `queue_entries` (its foreign key takes
+  `FOR KEY SHARE` on the event row).
+- Rejoin: waiting-room advisory lock (shared) → the caller's `queue_entries` row `FOR UPDATE`.
+- Draw: waiting-room advisory lock (exclusive) → event row `FOR NO KEY UPDATE` → `queue_entries` rows.
+- Token issue (`/queue/me`): one `UPDATE` of the caller's `queue_entries` row, holding no other lock.
+
+No pair waits on the other in opposite orders. Join, rejoin and draw meet first at the
+waiting-room advisory lock, so none of them holds a row while waiting for another's advisory
+lock. A reservation and a rejoin take different advisory locks and meet only at one
+`queue_entries` row; whichever holds it waits for nothing the other holds. A reservation needs an
+admission token, which exists only after its event's draw committed, so it never overlaps that
+draw; and since it locks its `queue_entries` row before any ticket type, a transaction holding a
+ticket type never waits for a `queue_entries` row, while the draw never touches ticket types.
 
 `reconcile_stock` sets `stock:{id} = capacity - sold - held` for every ticket type of
 published events, using a short Redis lock `lock:reconcile` to avoid overlapping runs.
@@ -86,9 +159,9 @@ published events, using a short Redis lock `lock:reconcile` to avoid overlapping
 | `stock:{ticket_type_id}` | int | none | Available units; changed only by Lua scripts, `reconcile_stock` and publish |
 | `rl:id:{identity_hash}:{route}` | GCRA state | bucket period | Rate limit per identity (Lua GCRA) |
 | `rl:ip:{ip_hash}:{route}` | GCRA state | bucket period | Independent bucket per client IP from `CloudFront-Viewer-Address` |
-| `wr:{event_id}:queue` | sorted set | until event end | Waiting room, one member per identity (S-21) |
-| `wr:{event_id}:issued:{identity_hash}` | string | until event end | Admission token issued once |
-| `wr:{event_id}:used:{jti}` | string | 15 min | Admission token consumed (single use) |
+| `wr:{event_id}:queue` | sorted set | until event end | Cache of the waiting room, one member per identity (S-21, S-30): a drawn entry scores its `position`, a late entry `10**12` + microseconds from `on_sale_at` to `joined_at`; written only with `ZADD GT` and rebuilt from `queue_entries` (F8) |
+| `wr:{event_id}:drawn` | string | until event end | `queue_drawn_at` in epoch ms, set after the cache is loaded; missing while `queue_drawn_at` is set means the cache must be rebuilt (iteration 2) |
+| `lock:wr:{event_id}:load` | string | 30 s (`SET NX EX 30`) | One cache load at a time; the expiry frees the queue if a loader crashes (iteration 2) |
 | `abandon:{event_id}:{identity_hash}` | int | 30 min, reset on every increment (`INCR` then `EXPIRE 1800`) | Expired or cancelled reservations; ≥ 2 blocks reserving (S-23) |
 | `risk:ja4ip:{sha256}` | HyperLogLog | 10 min | Distinct identities per JA4 + IP (S-24) |
 | `cache:event:{id}` | JSON | 60 s | Event detail; deleted on edit or publish |
@@ -96,7 +169,12 @@ published events, using a short Redis lock `lock:reconcile` to avoid overlapping
 | `lock:reconcile` | string | 60 s | Mutual exclusion for `reconcile_stock` |
 | `celery-task-meta-*` | Celery | 1 day | Result backend |
 
-Redis is never a broker in this design and never a source of truth. Only public data is cached.
+Redis is never a broker in this design and never a source of truth. Only public data is cached,
+except the waiting room, whose order lives in `queue_entries` (PostgreSQL) and whose sorted set is
+only a rebuildable cache (F8).
+
+Version requirement: the waiting room writes with `ZADD GT`, which needs Redis 6.2 or later. The
+pinned image is `redis:7.4.12-bookworm` (`infra/compose.local.yml`); never pin an older one.
 The per-identity limit of 6 is not a Redis counter: it is computed in PostgreSQL under an advisory
 lock (F1), so it cannot drift or expire early.
 

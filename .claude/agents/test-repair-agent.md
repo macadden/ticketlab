@@ -30,7 +30,7 @@ Make the relevant tests pass by fixing the real cause, only when the cause is lo
 ## Constraints
 
 - Never delete tests, weaken assertions, add `skip`/`xfail`, raise timeouts to hide races, or replace a real adapter with a mock to make a test pass.
-- The eleven MVP scenario tests in `docs/spec/09-roadmap.md` and every `tests/security/` and `tests/runtime/` test are protected: repair the code, never the assertion.
+- The twelve MVP scenario tests in `docs/spec/09-roadmap.md` and every `tests/security/` and `tests/runtime/` test are protected: repair the code, never the assertion.
 - Never edit migrations that may have been applied, `uv.lock`, `package-lock.json`, `.env*` or secrets.
 - Do not run destructive commands, start long-lived services or investigate unrelated failures.
 
