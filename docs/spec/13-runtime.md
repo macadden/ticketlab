@@ -2,7 +2,7 @@
 
 TicketLab runs on Python 3.14. This file records why, the known risks of that choice, the rules
 and tests that keep them under control, and how dependencies and vulnerabilities are watched.
-Facts below were checked on 2026-10-23; re-check them in every watch run instead of trusting them.
+Facts below were last checked on 2026-11-10; re-check them in every watch run instead of trusting them.
 
 ## Pinned runtime
 
@@ -26,22 +26,50 @@ image exist; record the move in an ADR.
 | Package | Floor | Reason |
 | --- | --- | --- |
 | CPython | 3.14.10 | Latest expedited security release (2026-10-25: `ssl`, `tarfile`, eMudhra CA distrust); 3.14.8 and 3.14.9 were security releases too. `pip-audit` does not check the interpreter, so `test_interpreter.py` does. Raise it with every CPython security release |
-| `celery` | 5.6.3 | 5.6.0 has initial 3.14 support; 5.6.3 fixes a `NameError` with `TYPE_CHECKING` annotations under PEP 649. Move to 5.7 once it is final (it adds the 3.14 classifier) |
+| `celery` | 5.7.0 | First final release that officially supports CPython 3.14 (classifier, 2026-11-05); needs kombu 5.7 and billiard 4.3.2. It hard-pins `python-dateutil==2.9.0.post0` (pure Python), which is why that package is below its latest major |
 | `pydantic` | 2.14.2 | 2.12 was the first release with 3.14 support (Pydantic V1 does not work on 3.14); 2.14.2 fixes GHSA-qpmf-fgh3-ff25 and GHSA-3r8g-cqwr-jr29 (`extra="allow"` paths) |
 | `asyncpg` | 0.31 | First release with 3.14 support |
 | `structlog` | 26.1.0 | Logging library (`14-logging.md`, ADR 0009); 26.1.0 lists Python 3.14 in its classifiers (checked 2026-10-23 on PyPI) |
 | Any other package | a release with cp314 wheels, or pure Python with 3.14 in its classifiers or CI | Avoid source builds and untested combinations |
 
+**Source-build exception (decided 2026-11-10).** `cryptography` publishes no macOS x86_64 wheels since
+49.0.0 (2026-06-12; 48.0.1 was the last). It is the only package allowed to build from source, only on
+Intel-Mac development machines, and only while every shipped artifact (backend images, Lambda
+packages, CI) keeps installing prebuilt Linux wheels (manylinux abi3 for x86_64 and aarch64 exist). It
+covers both uv projects: `lambdas/` (through moto, test-only) and `backend/` (from Day 2, `pyjwt[crypto]`).
+The build needs a Rust toolchain (rustup), listed as a prerequisite in `infra/README.md`. Pinning
+`cryptography<49` was rejected: it would hold a security-critical library back. A watch run re-checks
+whether macOS x86_64 wheels return; any other source build is still a finding.
+
+**Dev-only exception: `docker` (decided 2026-11-10).** `docker` 7.2.0, pulled in by `testcontainers`
+for the integration tests, lists no 3.14 classifier and docker-py's CI stops at 3.12. It is pure
+Python, test tooling only (never in an image or a Lambda), and the integration suite exercises it on
+3.14. Accepted on those conditions; each watch run re-checks whether a release declares 3.14.
+
 ## Risk register
 
 | ID | Risk | Rule (where it is enforced) | Guard | Revisit when |
 | --- | --- | --- | --- | --- |
-| R-01 | Celery has only initial 3.14 support; the stable line does not list 3.14 in its classifiers | Floor 5.6.3; tasks at module level with runtime-importable annotations (`rules/backend.md`, `celery-task` skill) | `tests/runtime/test_celery_runtime.py`; scenario tests Expiry and Worker crash | Celery 5.7.0 final is published, or any Celery release notes mention 3.14 |
+| R-01 | Celery's 3.14 support is new (official only since 5.7.0) | Floor 5.7.0; tasks at module level with runtime-importable annotations (`rules/backend.md`, `celery-task` skill) | `tests/runtime/test_celery_runtime.py`; `tests/integration/test_worker_noop.py`; scenario tests Expiry and Worker crash | Any Celery 5.7.x release note mentions 3.14, PEP 649 or billiard's start method |
 | R-02 | Pydantic has limited support for complex deferred annotations (models in functions, nested scopes) | Models at module level (`rules/backend.md`, `rules/lambdas.md`, `backend-endpoint` skill) | `tests/runtime/test_models_runtime.py` | Pydantic closes issue #12080 or a release note changes 3.14 support |
 | R-03 | PEP 649 changes how FastAPI, Pydantic, SQLAlchemy and Celery read annotations | No `from __future__ import annotations`; no `TYPE_CHECKING`-only types in runtime annotations; floors above | `tests/runtime/test_annotations_runtime.py` | Any upgrade of those four libraries |
 | R-04 | `python3.14` Lambda cold starts could be slower than on earlier runtimes | Measure the `Init Duration` after the first deploy and record it in `infra/README.md` (`rules/lambdas.md`) | Manual measurement during `/aws-provision` | A function's `Init Duration` exceeds 1 s, or the checkin p95 latency degrades |
 | R-05 | On Linux, `ProcessPoolExecutor` now defaults to `forkserver`, so parent globals are not inherited | No process pools in `app/` or `lambdas/`; if needed, explicit `mp_context` plus an ADR (`rules/backend.md`) | `tests/runtime/test_no_process_pools.py` | Someone needs CPU parallelism outside Celery |
 | R-06 | A dependency or the interpreter gets a published vulnerability | Watch procedure below; fixes reported before they are applied | `pip-audit`, `npm audit`, Dependabot alerts, scheduled CI | Every watch run |
+
+**R-05 note: billiard on macOS (found 2026-11-10).** billiard 4.3.2 starts Celery's prefork children
+with `spawn` on macOS (`billiard/context.py`, celery/celery#9894) and with `fork` on Linux. Celery's
+prefork fast path expects forked children, so a worker run directly on a Mac fails every task
+(`ValueError: not enough values to unpack (expected 3, got 0)` in `fast_trace_task`). Production and
+compose workers run Linux images and fork, which `tests/integration/test_worker_noop.py` asserts
+(`ForkPoolWorker`) with the image built from `backend/Dockerfile`. No host workaround was confirmed:
+`FORKED_BY_MULTIPROCESSING=1` was tested and still fails, billiard has no start-method override, and
+`set_start_method("fork")` in `app/` is what R-05 forbids. On a Mac, run workers through compose
+(`infra/README.md`). Re-tested on Celery 5.7.0 (2026-11-10, time-boxed): its `process_initializer`
+now sets up non-forked children, so the `ValueError` is gone and the worker logs each task as
+succeeded, but the per-message results never reached the client; host workers on a Mac stay
+unsupported. `worker_pool_start_method` (new in 5.7) only selects `spawn`, it cannot force `fork`.
+Revisit when billiard or Celery changes its macOS start method.
 
 ## Guard tests
 
@@ -84,7 +112,7 @@ Two reminders make the last two triggers hard to miss (both built on Day 1C):
 The run checks:
 
 1. The interpreter: latest 3.14.x on python.org, whether the pinned patch is behind it, and any CPython security release since the last run.
-2. The "Revisit when" column of the risk register: Celery 5.7 status, Pydantic 3.14 notes, the Lambda deprecation table, and whether the SAM build image still exists.
+2. The "Revisit when" column of the risk register: Celery 5.7.x notes, Pydantic 3.14 notes, the Lambda deprecation table, and whether the SAM build image still exists.
 3. Vulnerabilities: `cd backend && uv run pip-audit`, `uv run pip-audit -r ../lambdas/<name>/requirements.txt` for each Lambda, and `cd frontend && npm audit --omit=dev` (skipped, with a note, while `frontend/package-lock.json` does not exist).
 4. Drift: `cd backend && uv tree --outdated --depth 1` and `cd frontend && npm outdated`; any package below a floor is a finding.
 5. Guard tests: `cd backend && uv run pytest -q -m runtime`.
@@ -97,7 +125,7 @@ The watch never changes code, locks or configuration. It reports, suggests, and 
 | --- | --- | --- |
 | Critical | Exploitable CVE in a package reachable from the API, Lambdas or workers; CPython security release for a flaw the project uses | Tell the user at once; suggest the smallest fixed version; stop other work until the user decides |
 | High | CVE with a fix in a direct dependency; a guard test failing | Report in the same session with the suggested fix |
-| Medium | Package below a floor; Celery 5.7 final available; pinned CPython patch behind | Report and propose the upgrade for the next working day |
+| Medium | Package below a floor; a risk register "Revisit when" condition met; pinned CPython patch behind | Report and propose the upgrade for the next working day |
 | Low | Outdated but supported package; documentation drift in this file | List it |
 
 Every suggested fix must:
@@ -123,3 +151,4 @@ Append one row per `/runtime-watch` run; never rewrite earlier rows.
 | --- | --- | --- | --- | --- |
 | 2026-10-23 | 3.14.9 latest; 3.13 security-only | 5.6.3 stable, 5.7.0rc1 | Initial assessment: R-01..R-05 recorded, no code yet | Create guard tests and CI on Day 1 |
 | 2026-11-03 | 3.14.10 latest (3.14.8, .9 and .10 security releases); venv was on 3.14.7; 3.15 released 2026-10-09 | 5.6.3 stable, 5.7.0rc1 (no final) | 1 / 0 / 0 / 4: CPython 3.14.7 behind security releases (critical); pydantic GHSA-qpmf-fgh3-ff25 and GHSA-3r8g-cqwr-jr29, locked 2.14.2 not affected (low); no interpreter patch guard (low); annotations and models guards possibly due (low); 3.15 doc drift (low). `pip-audit` clean, no drift, `-m runtime` 7 passed | Done the same day: uv 0.13.7, CPython 3.14.10 pinned in `.python-version`, CPython floor 3.14.10 and pydantic floor 2.14.2 with guard tests. Pending: annotations and models guards (Day 1C), Lambda and npm audits once those projects exist |
+| 2026-11-10 | 3.14.10 latest (no new security release since 2026-10-25); 3.15.2 latest 3.15; Lambda python3.15 in preview, no SAM build-python3.15 | 5.6.3 locked at the start; 5.7.0 final 2026-11-05 (3.14 classifier, kombu 5.7, billiard 4.3.2) | 0 / 0 / 1 / 5: Celery 5.7.0 final available, R-01 revisit met (medium); docker 7.2.0 (dev-only, via testcontainers) lists no 3.14 classifier or CI (low); patch drift pydantic 2.14.3, fastapi 0.162.3, ruff 0.17.4, click 8.5.1 (low); rabbitmq 4.4.0 available, 4.3.7 is the current 4.3 patch (low); Celery 5.7 `worker_pool_start_method` to re-test against the R-05 macOS note (low); doc drift (low). `pip-audit` clean (backend; lambdas lock via `uv export`); all pinned image tags at their current patch; cryptography still has no macOS x86_64 wheels (exception holds); `-m runtime` 22 passed | Done the same day: Celery 5.7.0 (floor raised; it hard-pins python-dateutil 2.9.0.post0), docker dev-only exception recorded, R-05 note re-tested on 5.7.0 (host workers on a Mac still unsupported), doc dates updated. Not applied: patch bumps (optional), rabbitmq 4.4. Pending: per-Lambda requirements audits, npm audit (Day 6) |

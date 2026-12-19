@@ -71,7 +71,9 @@ no CORS. Rationale and threat model: `11-security.md` (S-01).
 
 Business logic depends on interfaces in `backend/app/ports/`. `settings.runtime` (`local` | `aws`)
 (required, no default: a missing or unknown `TICKETLAB_RUNTIME` fails startup) selects one of two Abstract Factories, `LocalInfrastructure` or `AwsInfrastructure`, in
-`app/infrastructure/container.py` (the composition root). Patterns and SOLID rules: `10-design.md`.
+`app/infrastructure/container.py` (the composition root: the shared base and `build_infrastructure`;
+the families live in `local_infrastructure.py` and `aws_infrastructure.py`, each imported only for its
+runtime, so an `aws` process never loads `app.adapters.local`). Patterns and SOLID rules: `10-design.md`.
 
 Every port method that does I/O is `async def`. Services are async and are shared by the API and the
 Celery workers (see "Execution model" below). Adapters built on blocking SDKs (boto3, the local

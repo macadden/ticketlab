@@ -17,6 +17,15 @@ business logic of its own (`10-design.md`).
 - `task_serializer="json"`, `accept_content=["json"]`, `task_acks_late=True`,
   `task_reject_on_worker_lost=True`, `task_acks_on_failure_or_timeout=False`, `worker_prefetch_multiplier=1`,
   `worker_hijack_root_logger=False`, `timezone="UTC"`.
+- A child whose `worker_process_init` fails exits (`SystemExit(78)`, EX_CONFIG) before taking any
+  task: Celery swallows exceptions raised by signal receivers, and a child without its runtime would
+  otherwise fail every task it takes. The parent respawns it; prefetched messages stay unacked.
+- Each task runs in a fresh copy of the caller's `contextvars` context: values bound before the task
+  are visible inside it, and nothing a task binds leaks into the next task in the same child.
+- `control_queue_exclusive=True` and `event_queue_exclusive=True`: RabbitMQ 4 denies transient
+  non-exclusive queues (deprecated feature `transient_nonexcl_queues`), and Celery's remote-control
+  (`pidbox`) and event queues are transient. Exclusive queues are still allowed; task queues stay
+  durable.
 - Celery acknowledges failed late-ack tasks by default; `task_acks_on_failure_or_timeout=False` makes a
   final failure reject the message without requeue so it reaches `dead_letter`. An integration test
   asserts that a task failing after its last retry lands in `dead_letter`.
@@ -51,6 +60,12 @@ land in queue `dead_letter`, bound to exchange `dlx`, for inspection in the mana
 | `relay_outbox()` | default | Beat, every 10 s | none (next run retries) | `published_at` + `FOR UPDATE SKIP LOCKED`, batches of 100 in `created_at` order |
 | `reconcile_stock()` | default | Beat, every 5 min | none | Recomputes from PostgreSQL |
 | `daily_sales_report()` (iteration 2) | default | Beat, 03:00 UTC | 2 | Overwrites the day's CSV |
+| `noop()` | default | Tests and manual checks only (never Beat, never the API) | none | No state: it only runs the dependency check (`SELECT 1`, Redis `PING`, broker connect) |
+
+`noop` is a verification task for the async execution model (ADR 0011), not a business task. It
+exists to prove, with a real prefork worker, that each child process builds its own `asyncio.Runner`,
+async engine and Redis client in `worker_process_init` and runs an async call through them. It
+contains no business logic and calls no service.
 
 `expire_reservation` sets `EXPIRED`, decrements `ticket_types.held` and writes outbox
 `ReservationExpired` in one transaction; after commit it releases the Redis stock and increments

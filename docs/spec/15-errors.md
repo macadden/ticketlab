@@ -185,7 +185,8 @@ X-Request-ID: 019a4b7e-6c1d-7f3a-9b2e-5d8c4a1f0e77
 - Headers: `Cache-Control: no-store` on every error; `WWW-Authenticate: Bearer` on 401 without a
   token and `WWW-Authenticate: Bearer error="invalid_token"` on 401 with a rejected token
   (RFC 6750); `Retry-After` on 429 and 503.
-- `500` and `503` bodies carry only `type`, `title`, `status`, `code` and `request_id`.
+- `500` and `503` bodies carry only `type`, `title`, `status`, `code` and `request_id`, plus the
+  `retry_after_s` extension on 503.
 - The OpenAPI document declares a `Problem` schema whose `code` is an enum generated from the
   exception registry, and every route lists its error statuses in `responses=`, so the generated
   TypeScript types give the frontend a typed `code` union.

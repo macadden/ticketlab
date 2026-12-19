@@ -12,12 +12,12 @@ Spec: `docs/spec/02-architecture.md`, `03-domain.md`, `04-flows.md`, `05-async.m
 - Python 3.14, patch pinned in `backend/.python-version` (at or above the CPython floor in `docs/spec/13-runtime.md`); `requires-python = ">=3.14,<3.15"` in `pyproject.toml`.
 - `uv` owns the virtual environment (`backend/.venv`). Bootstrap with `cd backend && uv sync`.
 - Add dependencies with `uv add` / `uv add --dev`; never edit `uv.lock` by hand, never use pip.
-- Run tools through `uv run` (`uv run uvicorn app.main:create_app --factory --reload`, `uv run pytest`, `uv run celery -A app.worker.celery_app worker -Q default`).
+- Run tools through `uv run` (`uv run uvicorn app.main:create_app --factory --reload`, `uv run pytest`, `uv run celery -A app.worker.celery_app worker -Q default` on Linux; on a Mac run workers through compose, R-05 note in `docs/spec/13-runtime.md`).
 - Docker images install dependencies with `uv sync --frozen --no-dev` from the committed lock file.
 
 ## Python 3.14 compatibility (risk register in `docs/spec/13-runtime.md`)
 
-- Version floors: `celery>=5.6.3`, `pydantic>=2.14.2`, `asyncpg>=0.31`. Never pin FastAPI, Pydantic, SQLAlchemy, Celery or kombu to a release older than the floor or one whose wheels or classifiers predate 3.14 (R-01, R-03).
+- Version floors: `celery>=5.7.0`, `pydantic>=2.14.2`, `asyncpg>=0.31`. Never pin FastAPI, Pydantic, SQLAlchemy, Celery or kombu to a release older than the floor or one whose wheels or classifiers predate 3.14 (R-01, R-03).
 - Annotations are evaluated lazily (PEP 649). Do not add `from __future__ import annotations`. Any type used in a Pydantic model, a FastAPI signature, a SQLAlchemy `Mapped[...]` or a Celery task signature must be importable at runtime, never only under `if TYPE_CHECKING:` (R-01, R-03).
 - Pydantic models, ORM models and Celery tasks are defined at module level, never inside functions, closures or other classes (R-02).
 - Do not use `ProcessPoolExecutor` or `multiprocessing` in `app/`; if one is ever needed, pass an explicit `mp_context` and record why in an ADR. Celery's prefork pool (billiard) is the only process pool (R-05).
@@ -39,7 +39,7 @@ Spec: `docs/spec/02-architecture.md`, `03-domain.md`, `04-flows.md`, `05-async.m
 - Routers stay thin: parse input, call one service, map the result to a response schema. No business logic and no SQL in routers.
 - Domain entities are plain dataclasses whose methods enforce rules (`Reservation.confirm()`, `Reservation.expire()`) through a transitions table. They raise domain exceptions that declare `code` and `http_status`; `app/api/errors.py` has one generic handler (no `if/elif`).
 - Repositories map ORM rows to entities explicitly; the domain never imports SQLAlchemy.
-- Composition root: `app/infrastructure/container.py` with `LocalInfrastructure` and `AwsInfrastructure` (Abstract Factory). Resources are created in the FastAPI `lifespan` and injected with `Depends`; no module-level singletons.
+- Composition root: `app/infrastructure/container.py` (shared base and `build_infrastructure`) with `LocalInfrastructure` in `local_infrastructure.py` and `AwsInfrastructure` in `aws_infrastructure.py` (Abstract Factory); each family module is imported only for its runtime, so an `aws` process never loads `app.adapters.local`. Resources are created in the FastAPI `lifespan` and injected with `Depends`; no module-level singletons.
 - Ports are per consumer (`EventReader`, `EventSearch`, `NotificationReader`, `DoorAccessRegistry`); do not merge read and write sides that live in different processes.
 
 ## FastAPI conventions
@@ -56,7 +56,7 @@ Spec: `docs/spec/02-architecture.md`, `03-domain.md`, `04-flows.md`, `05-async.m
 - `AwsInfrastructure` sets `docs_url=None`, `openapi_url=None` and never mounts dev routes (`/auth/dev-token`, `/dev/checkin`) or the local Lambda runner; the fake gateway is mounted only when `fake_gateway_enabled` (`10-design.md`).
 - `X-Origin-Verify` and the IP bucket are skipped only where `06-api.md` says so: `/api/v1/health*` (both) and the webhook (IP bucket only; the internal caller sends `X-Origin-Verify`). The client IP comes from `CloudFront-Viewer-Address` in `aws` (missing → 403, fail closed) and from the socket peer in `local`.
 - `FileStorage` (local) signs presigned URLs with `s3_public_endpoint_url` and talks to MinIO with `s3_endpoint_url`; the AWS adapter uses `region_name="us-east-1"` with virtual-hosted addressing so URLs match the CSP host.
-- Settings come from `pydantic-settings` (`app/infrastructure/settings.py`); `runtime` selects `local` or `aws` adapters.
+- Settings come from `pydantic-settings` (`app/infrastructure/settings.py`); `runtime` selects `local` or `aws` adapters. Every entry point (API factory, Celery, Alembic) builds them with `load_settings()`, which fails closed with `ConfigurationError` carrying field names only, never input values (S-16).
 
 ## Database
 

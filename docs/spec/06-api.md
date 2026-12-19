@@ -42,7 +42,7 @@ are generated from.
 | `GET /api/v1/me/notifications` | authenticated | CU-10 | Reads DynamoDB by the caller's `users.id` |
 | `POST /api/v1/me/notifications/{sk}/read` | authenticated | CU-10 | `sk` URL-encoded (it contains `#` and `:`), at most 100 characters; conditional update on the caller's own key, 404 for an unknown `sk` |
 | `GET /api/v1/me/door-events` | authenticated | CU-11 | Events where the caller is assigned door staff; repeats the pending `door_access` sync (F6) |
-| `GET /api/v1/health` · `GET /api/v1/health/ready` | none | — | Liveness; readiness checks DB, Redis, RabbitMQ; no version or dependency details in the body. Exempt from `X-Origin-Verify` and rate limits so the container healthcheck works; never exposed beyond that |
+| `GET /api/v1/health` · `GET /api/v1/health/ready` | none | — | Liveness; readiness checks DB, Redis, RabbitMQ (one probe at a time, outcome reused for 5 s, so the request rate never becomes the probe rate); no version or dependency details in the body. Exempt from `X-Origin-Verify` and rate limits so the container healthcheck works; never exposed beyond that |
 | `POST /checkin` | Cognito JWT + `door_access` | CU-11 | API Gateway → Lambda, see F4 |
 | `POST /api/v1/dev/checkin` | dev token, `local` only | CU-11 | Local shim that invokes the `checkin` handler module against DynamoDB Local; not registered in `aws` |
 | `POST /api/v1/graphql` | public | CU-13 | Iteration 2 |
