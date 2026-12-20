@@ -1,0 +1,76 @@
+{
+  "_comment": "Redaction test vectors shared by backend/tests/logging/test_redaction.py and, from Day 5, each Lambda's _logging.py tests (docs/spec/14-logging.md, S-26). All values are fake. 'secrets' are passed to the redactor as exact known values (X-Origin-Verify, passwords); every string in 'must_not_contain' must be absent from the rendered line.",
+  "vectors": [
+    {
+      "kind": "jwt",
+      "text": "token rejected: eyJhbGciOiJSUzI1NiIsImtpZCI6InRlc3QifQ.eyJzdWIiOiJmYWtlLXN1YmplY3QifQ.ZmFrZS1zaWduYXR1cmUtYnl0ZXM",
+      "must_not_contain": [
+        "eyJhbGciOiJSUzI1NiIsImtpZCI6InRlc3QifQ",
+        "ZmFrZS1zaWduYXR1cmUtYnl0ZXM"
+      ]
+    },
+    {
+      "kind": "bearer",
+      "text": "Authorization: Bearer opaque-access.token_value~123",
+      "must_not_contain": [
+        "opaque-access.token_value~123"
+      ]
+    },
+    {
+      "kind": "email",
+      "text": "door staff ana.perez+tickets@example.com not found",
+      "must_not_contain": [
+        "ana.perez",
+        "example.com"
+      ]
+    },
+    {
+      "kind": "presigned_url",
+      "text": "https://ticketlab-tickets.s3.us-east-1.amazonaws.com/tickets/019a4b7e.pdf?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAFAKEEXAMPLE%2F20261220%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261220T000000Z&X-Amz-Expires=300&X-Amz-SignedHeaders=host&X-Amz-Security-Token=FAKESESSIONTOKEN123&X-Amz-Signature=8c6f0d1e2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5",
+      "must_not_contain": [
+        "AKIAFAKEEXAMPLE",
+        "FAKESESSIONTOKEN123",
+        "8c6f0d1e2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5"
+      ]
+    },
+    {
+      "kind": "signature",
+      "text": "X-Signature: sha256=9b74c9897bac770ffc029102a200c5de2d1d1fbc3f2a7c4a7a7f6e5d4c3b2a19",
+      "must_not_contain": [
+        "9b74c9897bac770ffc029102a200c5de2d1d1fbc3f2a7c4a7a7f6e5d4c3b2a19"
+      ]
+    },
+    {
+      "kind": "dsn",
+      "text": "cannot connect to postgresql+asyncpg://ticketlab_app:fake-db-pass-0123@postgres:5432/ticketlab",
+      "must_not_contain": [
+        "fake-db-pass-0123"
+      ]
+    },
+    {
+      "kind": "origin_secret",
+      "text": "X-Origin-Verify mismatch, got fake-origin-verify-secret-value-42",
+      "secrets": [
+        "fake-origin-verify-secret-value-42"
+      ],
+      "must_not_contain": [
+        "fake-origin-verify-secret-value-42"
+      ]
+    },
+    {
+      "kind": "dsn_empty_user",
+      "text": "redis connect failed: redis://:fake-redis-pass-0042@redis:6379/1",
+      "must_not_contain": [
+        "fake-redis-pass-0042"
+      ]
+    },
+    {
+      "kind": "presigned_post",
+      "text": "fields={'key': 'posters/019a.png', 'x-amz-credential': 'AKIAFAKEPOSTCRED/20261220/us-east-1/s3/aws4_request', 'x-amz-signature': 'f00dfacecafe0123456789abcdef0123456789abcdef0123456789abcdef0123'}",
+      "must_not_contain": [
+        "AKIAFAKEPOSTCRED",
+        "f00dfacecafe0123456789abcdef0123456789abcdef0123456789abcdef0123"
+      ]
+    }
+  ]
+}

@@ -15,6 +15,12 @@ from app.infrastructure.errors import ConfigurationError
 
 Runtime = Literal["local", "aws"]
 DbSslMode = Literal["disable", "verify-full"]
+# The `service` field of every log line (docs/spec/14-logging.md, "Line schema"); compose sets it
+# per container. A fixed set, so a typo fails startup instead of producing an unknown stream.
+ServiceName = Literal["api", "worker-default", "worker-payments", "worker-tickets", "beat"]
+LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
+LogFormat = Literal["console", "json"]
+AppVersion = Annotated[str, Field(min_length=1, max_length=40, pattern=r"^[0-9A-Za-z._-]+$")]
 
 # Fixed identities (S-11, S-12): never configurable, so a deploy cannot fall back to a superuser.
 DB_APP_USER = "ticketlab_app"
@@ -53,8 +59,15 @@ class Settings(BaseSettings):
     # Required with no default: a deploy that forgets TICKETLAB_RUNTIME must not start with
     # the local family (docs on, dev routes from Day 2). Missing or unknown fails startup.
     runtime: Runtime
-    service_name: str = "ticketlab-api"
-    app_version: str = "0.1.0"
+    service_name: ServiceName = "api"
+    # Git commit SHA baked into the image (Dockerfile ARG GIT_SHA); "dev" when none was passed.
+    app_version: AppVersion = "dev"
+
+    # Logging (docs/spec/14-logging.md, "Implementation"). AwsInfrastructure refuses DEBUG, a
+    # non-JSON format and log_strict=True. log_strict is turned on only by the test fixtures.
+    log_level: LogLevel = "INFO"
+    log_format: LogFormat = "console"
+    log_strict: bool = False
 
     db_host: str = "postgres"
     db_port: Port = 5432

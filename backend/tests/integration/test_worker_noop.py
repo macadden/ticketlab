@@ -73,6 +73,23 @@ def _logs(container: DockerContainer) -> str:
     return (stdout + stderr).decode(errors="replace")[-6000:]
 
 
+# Command lines of every process in the container, one per line (no ps in the slim image).
+_LIST_PROCESSES = (
+    "import glob\n"
+    "for path in glob.glob('/proc/[0-9]*/cmdline'):\n"
+    "    try:\n"
+    "        print(open(path, 'rb').read().replace(b'\\0', b' ').decode(errors='replace'))\n"
+    "    except OSError:\n"
+    "        pass\n"
+)
+
+
+def _command_lines(container: DockerContainer) -> list[str]:
+    exit_code, output = container.exec(["python", "-c", _LIST_PROCESSES])
+    assert exit_code == 0, output
+    return [line for line in output.decode().splitlines() if line.strip()]
+
+
 def test_noop_runs_twice_in_real_prefork_children(stack: Stack, worker: DockerContainer) -> None:
     client = _client(stack)
     try:
@@ -87,6 +104,15 @@ def test_noop_runs_twice_in_real_prefork_children(stack: Stack, worker: DockerCo
     finally:
         client.close()
     logs = _logs(worker)
-    # Production start method: billiard forks on Linux (spawn would show SpawnPoolWorker).
-    assert "ForkPoolWorker" in logs, logs
-    assert logs.count("succeeded") >= 2, logs
+    # Both results came back above. Celery's own "succeeded" INFO line is silenced on purpose
+    # (celery.app.trace at WARNING, 14-logging.md: it prints the return value as free text), so the
+    # log only shows both messages reaching this worker.
+    assert logs.count("received") >= 2, logs
+    assert "succeeded in" not in logs, logs
+    # Production start method: billiard forks on Linux. A forked child keeps the parent's command
+    # line; a spawned one runs "python -c 'from billiard.spawn import spawn_main ...'". (Before
+    # Day 1C this read "ForkPoolWorker" from Celery's own log format, which the TicketLab log chain
+    # replaces.)
+    workers = [line for line in _command_lines(worker) if "celery" in line and "worker" in line]
+    assert len(workers) >= 3, workers  # the main process and its two prefork children
+    assert not any("spawn_main" in line for line in _command_lines(worker))

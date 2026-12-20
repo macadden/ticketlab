@@ -1,3 +1,4 @@
+import json
 import subprocess
 import sys
 import textwrap
@@ -9,6 +10,7 @@ from app.infrastructure.aws_infrastructure import AwsInfrastructure
 from app.infrastructure.container import build_infrastructure
 from app.infrastructure.errors import ConfigurationError
 from app.infrastructure.local_infrastructure import LocalInfrastructure
+from app.infrastructure.logging.startup import EXIT_CONFIG
 from app.infrastructure.settings import Settings
 from app.main import create_app
 from tests.factories import TEST_PASSWORDS, make_settings, set_required_env
@@ -28,13 +30,17 @@ def test_unknown_runtime_is_rejected_at_startup() -> None:
         Settings(runtime="staging", **TEST_PASSWORDS)  # type: ignore[arg-type]
 
 
-def test_missing_runtime_fails_app_startup(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_missing_runtime_fails_app_startup(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     # Every other required variable is set, so only the missing runtime can fail validation.
+    # Day 1C: the factory logs config.invalid (field names only) and exits with EX_CONFIG.
     set_required_env(monkeypatch)
     monkeypatch.delenv("TICKETLAB_RUNTIME", raising=False)
-    with pytest.raises(ConfigurationError) as caught:
+    with pytest.raises(SystemExit) as caught:
         create_app()
-    assert "runtime" in str(caught.value.log_context["fields"])
+    assert caught.value.code == EXIT_CONFIG
+    assert json.loads(capsys.readouterr().out)["fields"] == "runtime"
 
 
 def test_runtime_is_read_from_environment(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -44,14 +50,15 @@ def test_runtime_is_read_from_environment(monkeypatch: pytest.MonkeyPatch) -> No
 
 
 def test_unknown_runtime_from_environment_fails_app_startup(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     # The real deploy path: a wrong TICKETLAB_RUNTIME stops create_app() (fail closed).
     set_required_env(monkeypatch)
     monkeypatch.setenv("TICKETLAB_RUNTIME", "staging")
-    with pytest.raises(ConfigurationError) as caught:
+    with pytest.raises(SystemExit) as caught:
         create_app()
-    assert "runtime" in str(caught.value.log_context["fields"])
+    assert caught.value.code == EXIT_CONFIG
+    assert json.loads(capsys.readouterr().out)["fields"] == "runtime"
 
 
 def test_resources_before_start_fail_closed() -> None:

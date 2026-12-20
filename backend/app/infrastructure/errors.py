@@ -5,11 +5,11 @@ Unexpected failures: never shown in detail to the client, logged at ERROR with o
 
 from typing import ClassVar
 
-from app.domain.errors import TicketLabError
+from app.domain.errors import LogLevelName, TicketLabError
 
 
 class InfrastructureError(TicketLabError):
-    pass
+    log_level: ClassVar[LogLevelName] = "error"
 
 
 class DependencyUnavailable(InfrastructureError):
@@ -33,3 +33,4 @@ class ConfigurationError(InfrastructureError):
     http_status: ClassVar[int] = 500
     title: ClassVar[str] = "Internal error"
     log_event: ClassVar[str] = "config.invalid"
+    log_level: ClassVar[LogLevelName] = "critical"

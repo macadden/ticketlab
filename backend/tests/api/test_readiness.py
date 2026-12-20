@@ -33,6 +33,8 @@ async def test_ready_fails_closed_with_real_unreachable_dependencies(runtime: Ru
     body = response.json()
     assert body["code"] == "service_unavailable"
     # No driver message, host, port or dependency name reaches the client (S-27, CWE-209).
-    assert set(body) == {"type", "title", "status", "code", "retry_after_s"}
+    # 15-errors.md: 503 bodies carry request_id (Day 1C), equal to the X-Request-ID header.
+    assert set(body) == {"type", "title", "status", "code", "retry_after_s", "request_id"}
+    assert body["request_id"] == response.headers["X-Request-ID"]
     assert "127.0.0.1" not in response.text
     assert "postgres" not in response.text

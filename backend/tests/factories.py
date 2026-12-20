@@ -29,6 +29,11 @@ def make_settings(runtime: Runtime = "local", **overrides: Any) -> Settings:
     values: dict[str, Any] = {**TEST_PASSWORDS, **UNREACHABLE}
     if runtime == "aws":
         values["db_sslmode"] = "verify-full"
+        # AwsInfrastructure refuses anything else (docs/spec/14-logging.md, "Implementation").
+        values["log_format"] = "json"
+    else:
+        # The test fixtures are the only place log_strict is on: an unknown log key raises.
+        values["log_strict"] = True
     values.update(overrides)
     return Settings(runtime=runtime, **values)
 

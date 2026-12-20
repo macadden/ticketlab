@@ -1,0 +1,215 @@
+"""structlog configuration (docs/spec/14-logging.md, "Implementation"; ADR 0009).
+
+configure_logging() runs once per process: in the FastAPI app factory and in Celery's setup_logging
+signal. structlog renders through the standard logging module, and ProcessorFormatter sends
+third-party records (uvicorn, Celery, SQLAlchemy, botocore) through the same chain, so every line
+is filtered, redacted, sanitised and rendered the same way (S-26).
+"""
+
+import logging
+import sys
+from collections.abc import Iterable, Sequence
+from typing import Any, TextIO, override
+
+import structlog
+from structlog.typing import Processor
+
+from app.infrastructure.errors import ConfigurationError
+from app.infrastructure.logging.processors import (
+    MAX_LINE_CHARS,
+    AddServiceFields,
+    EventDict,
+    FilterAllowedKeys,
+    Redact,
+    add_timestamp,
+    format_exception,
+    minimal_line,
+    normalise_logger_name,
+    sanitize,
+)
+from app.infrastructure.settings import Settings
+
+# Third-party levels (14-logging.md): their DEBUG and INFO lines can contain SQL parameters,
+# signed URLs or headers. uvicorn.access is replaced by ticketlab.access (RequestContextMiddleware).
+THIRD_PARTY_LEVELS: dict[str, int] = {
+    "sqlalchemy.engine": logging.WARNING,
+    "botocore": logging.WARNING,
+    "boto3": logging.WARNING,
+    "urllib3": logging.WARNING,
+    "httpx": logging.WARNING,
+    "httpcore": logging.WARNING,
+    "kombu": logging.WARNING,
+    "celery": logging.INFO,
+    # Its INFO line ("Task ... succeeded in Xs: <repr(return value)>") is free text; TicketLab
+    # writes its own task.succeeded line instead.
+    "celery.app.trace": logging.WARNING,
+}
+# Loggers that libraries give their own handlers; they must propagate to the root handler instead.
+_PROPAGATING = ("uvicorn", "uvicorn.error", "celery", "celery.task", "celery.redirected")
+
+
+class _StdoutHandler(logging.StreamHandler[TextIO]):
+    """Write to the current sys.stdout (resolved per record, so test capture sees every line)."""
+
+    def __init__(self) -> None:
+        super().__init__(sys.stdout)
+
+    @property
+    def stream(self) -> TextIO:
+        return sys.stdout
+
+    @stream.setter
+    def stream(self, _value: TextIO) -> None:
+        pass
+
+
+class _FailSafeRenderer:
+    """Run the final processors; a failure yields the minimal line instead of an exception.
+
+    With log_strict=True (tests only; AwsInfrastructure refuses it) the failure propagates so the
+    test suite sees it (14-logging.md, "Logging must never break a request"; approved 2026-12-20).
+    """
+
+    def __init__(self, processors: Sequence[Processor], *, redact: Redact, strict: bool) -> None:
+        self._processors = processors
+        self._redact = redact
+        self._strict = strict
+
+    def __call__(self, logger: Any, method: str, event_dict: EventDict) -> str:
+        snapshot = dict(event_dict)
+        try:
+            result: Any = event_dict
+            for processor in self._processors:
+                result = processor(logger, method, result)
+            if not isinstance(result, str) or len(result) > MAX_LINE_CHARS:
+                return minimal_line(snapshot, self._redact)
+            return result
+        except Exception:
+            if self._strict:
+                raise
+            return minimal_line(snapshot, self._redact)
+
+
+class _TicketLabFormatter(structlog.stdlib.ProcessorFormatter):
+    @override
+    def format(self, record: logging.LogRecord) -> str:
+        # Defence in depth: never let the stdlib "--- Logging error ---" path print the raw
+        # record (it would hold unredacted values) when a formatter step fails.
+        try:
+            return super().format(record)
+        except Exception:
+            if getattr(self, "_ticketlab_strict", False):
+                raise
+            return '{"event": "[unrenderable]"}'
+
+
+def known_secrets(settings: Settings) -> list[str]:
+    """Secret values this process holds, redacted wherever they appear (S-26)."""
+    secrets = [settings.db_app_password, settings.redis_password, settings.rabbitmq_password]
+    if settings.db_migrator_password is not None:
+        secrets.append(settings.db_migrator_password)
+    return [secret.get_secret_value() for secret in secrets]
+
+
+def build_formatter(settings: Settings, *, secrets: Iterable[str] = ()) -> logging.Formatter:
+    strict = settings.log_strict
+    redact = Redact([*known_secrets(settings), *secrets])
+    pre_chain: list[Processor] = [
+        structlog.contextvars.merge_contextvars,
+        structlog.stdlib.add_log_level,
+        structlog.stdlib.add_logger_name,
+        add_timestamp,
+        AddServiceFields(
+            service=settings.service_name, env=settings.runtime, version=settings.app_version
+        ),
+        normalise_logger_name,
+        FilterAllowedKeys(strict=strict),
+    ]
+    renderer: Processor = (
+        structlog.processors.JSONRenderer()
+        if settings.log_format == "json"
+        # Not ConsoleRenderer: it re-renders exc_info from sys.exc_info() on extra lines, which
+        # would bypass redact and sanitize. key=value keeps one line per record.
+        else structlog.processors.KeyValueRenderer(
+            key_order=["timestamp", "level", "event", "logger"], drop_missing=True
+        )
+    )
+    final = _FailSafeRenderer(
+        [
+            structlog.stdlib.ProcessorFormatter.remove_processors_meta,
+            format_exception,
+            redact,
+            sanitize,
+            renderer,
+        ],
+        redact=redact,
+        strict=strict,
+    )
+    formatter = _TicketLabFormatter(foreign_pre_chain=pre_chain, processors=[final])
+    formatter._ticketlab_strict = strict  # type: ignore[attr-defined]
+    return formatter
+
+
+def refuse_unsafe_logging(settings: Settings) -> None:
+    """Fail closed in aws on DEBUG, the console format or log_strict (14-logging.md; S-26, S-27).
+
+    DEBUG lines may carry details that INFO never does, the console format is not machine-readable
+    for CloudWatch metric filters, and log_strict would turn an unknown log key into an exception.
+    Called by configure_logging, so every aws entry point (API, worker, Beat) refuses before it
+    logs anything, and by AwsInfrastructure.
+    """
+    if settings.runtime != "aws":
+        return
+    if settings.log_level == "DEBUG":
+        raise ConfigurationError(log_context={"reason": "log_level_debug_in_aws"})
+    if settings.log_format != "json":
+        raise ConfigurationError(log_context={"reason": "log_format_not_json_in_aws"})
+    if settings.log_strict:
+        raise ConfigurationError(log_context={"reason": "log_strict_in_aws"})
+
+
+def configure_logging(settings: Settings, *, secrets: Iterable[str] = ()) -> None:
+    """Configure structlog and the standard logging tree for this process."""
+    refuse_unsafe_logging(settings)
+    # A failing handler must not make the stdlib print the raw record (with unredacted values)
+    # to stderr through Handler.handleError (S-26).
+    logging.raiseExceptions = False
+    handler = _StdoutHandler()
+    handler.setFormatter(build_formatter(settings, secrets=secrets))
+
+    root = logging.getLogger()
+    for existing in list(root.handlers):
+        root.removeHandler(existing)
+    root.addHandler(handler)
+    root.setLevel(settings.log_level)
+
+    for name in _PROPAGATING:
+        library_logger = logging.getLogger(name)
+        library_logger.handlers.clear()
+        library_logger.propagate = True
+    access = logging.getLogger("uvicorn.access")
+    access.handlers.clear()
+    access.propagate = False
+    access.disabled = True
+    for name, level in THIRD_PARTY_LEVELS.items():
+        logging.getLogger(name).setLevel(max(level, logging.getLevelName(settings.log_level)))
+
+    structlog.configure(
+        processors=[
+            structlog.contextvars.merge_contextvars,
+            structlog.stdlib.filter_by_level,
+            structlog.stdlib.add_log_level,
+            structlog.stdlib.add_logger_name,
+            add_timestamp,
+            AddServiceFields(
+                service=settings.service_name, env=settings.runtime, version=settings.app_version
+            ),
+            normalise_logger_name,
+            # In the caller's chain, so with log_strict=True an unknown key raises into the test.
+            FilterAllowedKeys(strict=settings.log_strict),
+            structlog.stdlib.ProcessorFormatter.wrap_for_formatter,
+        ],
+        logger_factory=structlog.stdlib.LoggerFactory(),
+        wrapper_class=structlog.stdlib.BoundLogger,
+        cache_logger_on_first_use=False,
+    )

@@ -6,7 +6,9 @@ the base; Day 2 adds DomainError, AccessError, RequestError and the catalogue.
 """
 
 from collections.abc import Mapping
-from typing import ClassVar
+from typing import ClassVar, Literal
+
+type LogLevelName = Literal["info", "warning", "error", "critical"]
 
 
 class TicketLabError(Exception):
@@ -15,6 +17,7 @@ class TicketLabError(Exception):
     title: ClassVar[str]  # fixed English title
     detail_template: ClassVar[str | None] = None
     log_event: ClassVar[str]  # event name from 14-logging.md
+    log_level: ClassVar[LogLevelName]  # level of that line, per branch of the hierarchy
     retryable: ClassVar[bool] = False  # Celery autoretry only when True
     retry_after_s: ClassVar[int | None] = None  # Retry-After header and extension (429, 503)
 
