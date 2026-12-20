@@ -1,0 +1,8 @@
+# gitleaks configuration (docs/spec/08-aws.md "gitleaks runs in pre-commit and CI"), read from the
+# repository root by the pre-commit hook and by CI. Default rules, plus one path allowlist.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Fake redaction test vectors (docs/spec/14-logging.md, S-26): every value is fake by design"
+paths = ['''^lambdas/tests_shared/log_vectors\.json$''']

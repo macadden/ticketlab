@@ -1,0 +1,29 @@
+# Pre-commit hooks (docs/spec/09-roadmap.md Day 1C; 08-aws.md "gitleaks runs in pre-commit and CI").
+# pre-commit is a backend dev dependency (uv.lock). Install the git hook once:
+#   make hooks            (runs: cd backend && uv run pre-commit install)
+# Run on every file:      cd backend && uv run pre-commit run --all-files
+minimum_pre_commit_version: "3.0.0" # golang hooks bootstrap Go when it is missing (pre-commit 3.0+)
+
+repos:
+  # ruff from backend/uv.lock, so the hook and `make lint` always run the same version.
+  - repo: local
+    hooks:
+      - id: ruff-check
+        name: ruff check (backend)
+        entry: uv run --project backend ruff check --force-exclude
+        language: system
+        types: [python]
+        files: ^backend/
+      - id: ruff-format
+        name: ruff format --check (backend)
+        entry: uv run --project backend ruff format --check --force-exclude
+        language: system
+        types: [python]
+        files: ^backend/
+
+  # Secret scanning of the staged changes. Pinned by commit (a tag can be moved); keep it on the
+  # same release as GITLEAKS_VERSION in .github/workflows/ci.yml.
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: 83d9cd684c87d95d656c1458ef04895a7f1cbd8e # frozen: v8.30.1
+    hooks:
+      - id: gitleaks
