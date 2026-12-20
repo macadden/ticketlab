@@ -95,8 +95,13 @@ services:
   api:
     build:
       context: ../backend
+      args:
+        # Commit SHA for the `version` log field; `make up` exports it, plain compose gets "dev".
+        GIT_SHA: ${GIT_SHA:-dev}
     image: ticketlab-backend:local
-    environment: *backend-env
+    environment:
+      <<: *backend-env
+      TICKETLAB_SERVICE_NAME: api
     volumes:
       - ../lambdas:/lambdas:ro
     ports:
@@ -109,7 +114,9 @@ services:
     image: ticketlab-backend:local
     pull_policy: never
     command: ["celery", "-A", "app.worker.celery_app", "worker", "-Q", "default", "-c", "4", "--loglevel", "INFO"]
-    environment: *backend-env
+    environment:
+      <<: *backend-env
+      TICKETLAB_SERVICE_NAME: worker-default
     volumes:
       - ../lambdas:/lambdas:ro
     # Liveness of the main worker process only: children that cannot build their runtime exit
