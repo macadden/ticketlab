@@ -2,9 +2,9 @@
 # TicketLab backend image: API (uvicorn) and Celery workers share it; the command differs.
 # Base tag pinned to the CPython patch in backend/.python-version (docs/spec/13-runtime.md).
 
-FROM ghcr.io/astral-sh/uv:0.13.7 AS uv
+FROM ghcr.io/astral-sh/uv:0.14.0 AS uv
 
-FROM python:3.14.10-slim-trixie AS build
+FROM python:3.14.11-slim-trixie AS build
 COPY --from=uv /uv /usr/local/bin/uv
 ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
@@ -16,7 +16,7 @@ COPY pyproject.toml uv.lock .python-version ./
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev --no-install-project
 
-FROM python:3.14.10-slim-trixie AS runtime
+FROM python:3.14.11-slim-trixie AS runtime
 RUN groupadd --system --gid 10001 ticketlab \
     && useradd --system --uid 10001 --gid ticketlab --no-create-home --shell /usr/sbin/nologin ticketlab
 ENV PATH=/opt/venv/bin:$PATH \

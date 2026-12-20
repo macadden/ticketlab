@@ -7,6 +7,8 @@ dependencies = []
 
 [tool.uv]
 package = false
+# uv floor (docs/spec/13-runtime.md): an older uv refuses to run this project.
+required-version = ">=0.14.0"
 
 [tool.pytest.ini_options]
 addopts = "--strict-markers -ra"

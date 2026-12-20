@@ -33,7 +33,7 @@ from app.infrastructure.settings import Settings
 from tests.factories import make_settings
 
 REPO_DIR = Path(__file__).resolve().parents[3]
-POSTGRES_IMAGE = "postgres:16.15-trixie"
+POSTGRES_IMAGE = "postgres:16.16-trixie"
 REDIS_IMAGE = "redis:7.4.12-bookworm"
 RABBITMQ_IMAGE = "rabbitmq:4.3.7-management"
 STARTUP_TIMEOUT_S = 120

@@ -34,7 +34,7 @@ x-backend-depends: &backend-depends
 
 services:
   postgres:
-    image: postgres:16.15-trixie
+    image: postgres:16.16-trixie
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in infra/.env}

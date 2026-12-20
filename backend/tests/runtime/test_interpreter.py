@@ -12,7 +12,7 @@ from packaging.version import Version
 pytestmark = pytest.mark.runtime
 
 # Mirror the "Version floors" table in docs/spec/13-runtime.md.
-CPYTHON_FLOOR = (3, 14, 10)
+CPYTHON_FLOOR = (3, 14, 11)
 
 FLOORS = {
     "celery": "5.7.0",
