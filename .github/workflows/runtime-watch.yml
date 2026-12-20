@@ -1,0 +1,70 @@
+# Weekly runtime and dependency watch (docs/spec/13-runtime.md, "Watch procedure" and
+# "Notifications outside Claude Code sessions"). A failing step fails the run, and GitHub emails
+# the owner. It reports only: it never edits files, locks or configuration. Every step runs even if
+# an earlier one fails, so one run shows every finding.
+name: runtime-watch
+
+on:
+  schedule:
+    - cron: "17 6 * * 1" # Mondays 06:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  UV_VERSION: "0.13.7"
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: "**/uv.lock"
+
+      - name: Install locked dependencies
+        run: |
+          cd backend && uv sync --frozen
+          cd ../lambdas && uv sync --frozen
+
+      - name: CPython 3.14.x patch (fails when newer than backend/.python-version)
+        if: ${{ !cancelled() }}
+        run: cd backend && uv run python ../scripts/check_cpython_patch.py
+
+      - name: pip-audit (backend)
+        if: ${{ !cancelled() }}
+        run: cd backend && uv run pip-audit
+
+      - name: pip-audit (lambdas)
+        if: ${{ !cancelled() }}
+        run: |
+          cd lambdas
+          uv export --frozen --format requirements-txt --no-emit-project > "$RUNNER_TEMP/lambdas-requirements.txt"
+          cd ../backend
+          uv run pip-audit --disable-pip -r "$RUNNER_TEMP/lambdas-requirements.txt"
+          shopt -s nullglob
+          for requirements in ../lambdas/*/requirements.txt; do
+            echo "pip-audit: $requirements"
+            uv run pip-audit -r "$requirements"
+          done
+
+      - name: npm audit (frontend, once frontend/package-lock.json exists)
+        if: ${{ !cancelled() }}
+        run: |
+          if [ -f frontend/package-lock.json ]; then
+            cd frontend && npm audit --omit=dev
+          else
+            echo "npm audit: skipped, no frontend/package-lock.json yet (the frontend starts on Day 6)"
+          fi
+
+      - name: Runtime guard tests
+        if: ${{ !cancelled() }}
+        run: cd backend && uv run pytest -q -m runtime

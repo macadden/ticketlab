@@ -1,0 +1,31 @@
+# Dependabot (docs/spec/13-runtime.md, "Notifications outside Claude Code sessions"). Its pull
+# requests are suggestions: merge only after `check all` and the runtime and scenario tests pass.
+# Ecosystem values checked on 2026-12-20 against GitHub's "Supported ecosystems and repositories"
+# (uv and docker-compose are listed). Added later: pip for each lambdas/<name> as each function
+# ships its requirements.txt (Day 5), npm for /frontend once frontend/package-lock.json exists (Day 6).
+version: 2
+updates:
+  - package-ecosystem: uv
+    directories:
+      - /backend
+      - /lambdas
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+
+  # Base images of backend/Dockerfile (python, uv).
+  - package-ecosystem: docker
+    directory: /backend
+    schedule:
+      interval: weekly
+
+  # Image tags pinned in infra/compose.local.yml (postgres, redis, rabbitmq).
+  - package-ecosystem: docker-compose
+    directory: /infra
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

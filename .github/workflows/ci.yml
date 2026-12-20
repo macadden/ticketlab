@@ -1,0 +1,96 @@
+# CI (docs/spec/09-roadmap.md Day 1C; 11-security.md baseline; 13-runtime.md R-06).
+# Lint and every test (backend unit, logging, security, runtime and testcontainers integration;
+# Lambdas), the runtime guard tests, pip-audit for backend/ and lambdas/, npm audit once the
+# frontend exists, and gitleaks over the full history. Actions are pinned by commit SHA (Dependabot
+# keeps them current); the job token is read-only.
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UV_VERSION: "0.13.7"
+  # Same release as the gitleaks hook in .pre-commit-config.yaml (pinned there by commit).
+  GITLEAKS_VERSION: "8.30.1"
+  # SHA-256 of gitleaks_8.30.1_linux_x64.tar.gz, pinned here (checked 2026-12-20 against the
+  # release's checksums file and a local hash of the archive), so a replaced release asset fails.
+  GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # gitleaks scans every commit
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: "**/uv.lock"
+
+      - name: Install locked dependencies
+        run: |
+          cd backend && uv sync --frozen
+          cd ../lambdas && uv sync --frozen
+
+      - name: Lint (ruff, ruff format, mypy; eslint and tsc once frontend/ exists)
+        run: make lint
+
+      - name: Tests (backend incl. integration, Lambdas; frontend once it exists)
+        run: make test
+
+      - name: Runtime guard tests (13-runtime.md)
+        run: cd backend && uv run pytest -q -m runtime
+
+      # The audits and the secret scan run even when an earlier step failed, so one run shows
+      # every finding.
+      - name: pip-audit (backend)
+        if: ${{ !cancelled() }}
+        run: cd backend && uv run pip-audit
+
+      - name: pip-audit (lambdas)
+        if: ${{ !cancelled() }}
+        run: |
+          cd lambdas
+          uv export --frozen --format requirements-txt --no-emit-project > "$RUNNER_TEMP/lambdas-requirements.txt"
+          cd ../backend
+          uv run pip-audit --disable-pip -r "$RUNNER_TEMP/lambdas-requirements.txt"
+          shopt -s nullglob
+          for requirements in ../lambdas/*/requirements.txt; do
+            echo "pip-audit: $requirements"
+            uv run pip-audit -r "$requirements"
+          done
+
+      - name: npm audit (frontend, once frontend/package-lock.json exists)
+        if: ${{ !cancelled() }}
+        run: |
+          if [ -f frontend/package-lock.json ]; then
+            cd frontend && npm audit --omit=dev
+          else
+            echo "npm audit: skipped, no frontend/package-lock.json yet (the frontend starts on Day 6)"
+          fi
+
+      - name: gitleaks (full history)
+        if: ${{ !cancelled() }}
+        run: |
+          archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          base="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "$base/$archive"
+          echo "${GITLEAKS_SHA256}  ${archive}" | sha256sum --check --strict
+          tar -xzf "$archive" gitleaks
+          cd "$GITHUB_WORKSPACE"
+          "$RUNNER_TEMP/gitleaks" git --redact --verbose .
