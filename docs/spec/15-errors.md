@@ -71,6 +71,7 @@ class TicketLabError(Exception):
     title: ClassVar[str]                      # fixed English title
     detail_template: ClassVar[str | None] = None
     log_event: ClassVar[str]                  # event name from 14-logging.md
+    log_level: ClassVar[LogLevelName]         # "info" | "warning" | "error" | "critical", per family below
     retryable: ClassVar[bool] = False         # Celery autoretry only when True
 
     def __init__(self, *, params: Mapping[str, str | int] | None = None,
@@ -96,7 +97,7 @@ TicketLabError
     ├── DependencyUnavailable    503   retryable=True, Retry-After: 5
     ├── IntegrationError         500   a dependency answered something impossible
     ├── TransactionAborted       500   PostgreSQL 40P01 or 40001; retryable=True (Celery only)
-    └── ConfigurationError       —     raised at startup; the process exits
+    └── ConfigurationError       —     raised at startup; config.invalid at CRITICAL, exit 78
 ```
 
 `InvalidReservationTransition` (raised by `Reservation`) is a `Conflict` with code
@@ -270,7 +271,7 @@ reaches `dead_letter` (`05-async.md`); a scenario-style integration test asserts
 
 - `tests/unit/test_errors_registry.py`: every concrete `TicketLabError` subclass has a unique
   `code`, a status from its family, a `title`, a `log_event` from the catalogue in `14-logging.md`,
-  and appears in this file's catalogue (doc drift check).
+  a valid `log_level`, and appears in this file's catalogue (doc drift check).
 - `tests/api/test_problem_details.py` (the `tests/api/` folder is in the layout of `02-architecture.md`): for each code, status, `Content-Type`, `Cache-Control`,
   `X-Request-ID` and body keys; 500 bodies contain only the five allowed keys; a forced exception
   whose message contains an email and a JWT does not leak either in the body or the log.

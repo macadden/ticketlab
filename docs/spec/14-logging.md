@@ -94,8 +94,8 @@ fail the test suite (see Implementation).
 | `subject_hash` | identity events, and `checkin` denials without a `door_access` item | `HMAC-SHA256(identity_pepper, "sub:" + iss + " " + sub)`, first 16 hex characters; lets an investigator match a line to `users.auth_issuer`/`auth_subject` without logging them |
 | `action`, `resource_type`, `resource_id`, `outcome`, `reason` | audit | What was attempted, on what, the result and a reason code from a fixed enum (never free text) |
 | `security_event` | security events | OWASP Logging Vocabulary name, for example `authz_fail` |
-| `ip_hash` | audit and access | `HMAC-SHA256(identity_pepper, "ip:" + client_ip)`, first 16 hex characters; the IP comes from `CloudFront-Viewer-Address` |
-| `http_method`, `route`, `status`, `duration_ms`, `response_bytes`, `user_agent` | access | `route` is the route template (`/api/v1/reservations/{id}`), never the raw path or query string; `user_agent` truncated to 200 characters |
+| `ip_hash` | audit and access | `HMAC-SHA256(identity_pepper, "ip:" + client_ip)`, first 16 hex characters; the IP comes from `CloudFront-Viewer-Address`. Added on Day 2 together with the `identity_pepper` setting; the Day 1C access line has no IP field at all |
+| `http_method`, `route`, `status`, `duration_ms`, `response_bytes`, `user_agent` | access | `route` is the full route template, router prefixes included (`/api/v1/reservations/{id}`), never the raw path or query string, and `<unmatched>` when no route matched; `user_agent` truncated to 200 characters |
 | `error_code`, `exc_type`, `exc_info` | errors | Problem `code` from `15-errors.md`; exception class name; stack trace only at ERROR and above |
 | `task_name`, `task_id`, `queue`, `attempt`, `max_retries`, `countdown_s` | workers | Celery metadata |
 | `dependency` | dependency events | `postgres`, `redis`, `rabbitmq`, `opensearch`, `dynamodb`, `s3`, `secrets_manager`, `eventbridge` |
@@ -140,11 +140,18 @@ Additional rules:
 ## Log injection (ASVS 16.4.1, CWE-117)
 
 - Event names are constants from the catalogue (`LogEvent` and `AuditAction` enums); a guard test
-  rejects any logging call whose first argument is not a constant.
+  rejects any logging call whose first argument is not a `LogEvent.X` or `AuditAction.X` member or
+  `LogEvent(<expr>)`. The last form is for the generic error handler, which reads the event from
+  the exception class's `log_event`; `test_errors_registry.py` pins every `log_event` to the
+  catalogue, and `LogEvent(...)` raises on any other value.
 - Values are passed as structured fields, never formatted into the message (`log.info("reservation.created", reservation_id=rid)`, never f-strings or `%` formatting).
-- The JSON renderer escapes control characters. The `sanitize` processor also replaces CR, LF and
-  other C0 control characters in every string value and truncates strings to 256 characters, so
-  the local console renderer is safe too. A full line stays below 16 KB (Docker splits longer lines).
+- The JSON renderer escapes control characters. The `sanitize` processor also escapes C0 control
+  characters (CR and LF included), DEL, C1 controls (`U+0080`–`U+009F`, `NEL` included) and the
+  line and paragraph separators `U+2028`/`U+2029` as visible text (`\x0d`, `\u2028`) in every string
+  value, and truncates strings to 256 characters (`exc_info` to 8192, keeping the tail, where the
+  innermost frame and the exception message are), so the local console renderer is safe too. A
+  rendered line longer than 15,000 characters is replaced by the minimal line below, so a full line
+  stays below 16 KB (Docker splits longer lines).
 
 ## Correlation
 
@@ -176,12 +183,12 @@ WARNING keeps its meaning.
 
 | Event | Level | Outcome | When |
 | --- | --- | --- | --- |
-| `app.started` (sec `sys_startup`) | INFO | — | Process ready; logs `service`, `env`, `version`, adapter family; never configuration values |
+| `app.started` (sec `sys_startup`) | INFO | — | Process ready; logs `service`, `env`, `version`, `adapter_family` (`local` or `aws`); never configuration values |
 | `app.stopped` (sec `sys_shutdown`) | INFO | — | Graceful shutdown |
-| `config.invalid` | CRITICAL | error | Missing or contradictory settings; the process exits (fail closed) |
+| `config.invalid` | CRITICAL | error | Missing or contradictory settings; `fields` (setting names) and `types` (validation error types), or a `reason` code, never values; the process exits with status 78, `EX_CONFIG` (fail closed). The line is written directly as JSON by logger `ticketlab.startup`, through the same redaction and escaping, whatever the configured format |
 | `dependency.unavailable` | ERROR | error | A dependency times out or refuses connections; field `dependency` |
 | `dependency.recovered` | INFO | — | First success after `dependency.unavailable` |
-| `http.request.completed` | INFO | — | Access line for every request except `/api/v1/health*` |
+| `http.request.completed` | INFO | — | Access line for every request except the two health routes (`/api/v1/health`, `/api/v1/health/ready`), excluded by matched route template, never by path prefix |
 | `error.unhandled` | ERROR | error | Last-resort API handler; stack trace included (`15-errors.md`) |
 | `invariant.violated` | CRITICAL | error | A safety net fired: capacity CHECK, a terminal state changed, signing key missing |
 
@@ -272,20 +279,46 @@ WARNING keeps its meaning.
 - Library: `structlog` on top of the standard `logging` module (floor in `13-runtime.md`; decision
   in ADR 0009). Configuration lives in `app/infrastructure/logging/` and runs once: in the FastAPI
   app factory and in Celery's `setup_logging` signal, with `worker_hijack_root_logger=False`.
-- Processor chain, in order: `merge_contextvars` → `add_log_level` → `TimeStamper(fmt="iso", utc=True)`
-  → `add_service_fields` → `filter_allowed_keys` → `redact` → `sanitize` → `format_exc_info` (ERROR and
-  above only) → `JSONRenderer` (`aws`, forced) or `ConsoleRenderer` (`local`, default).
-- `structlog.stdlib.ProcessorFormatter` routes third-party loggers through the same chain, so uvicorn,
-  Celery, SQLAlchemy and botocore lines are redacted and rendered as JSON too.
-- Third-party levels: `uvicorn.access` disabled (replaced by `ticketlab.access`); `sqlalchemy.engine`
-  WARNING (INFO prints SQL with parameters; `echo=True` is forbidden); `botocore`, `boto3`, `urllib3`,
-  `httpx`, `kombu` WARNING (their DEBUG and INFO lines can contain signed URLs or headers); `celery` INFO.
+- Processor chain, in two stages. In the caller, in order: `merge_contextvars` → `filter_by_level`
+  → `add_log_level` → `add_logger_name` → `add_timestamp` (RFC 3339 UTC with milliseconds and `Z`;
+  structlog's `TimeStamper` gives microseconds) → `add_service_fields` → `normalise_logger_name`
+  (`app.<module>` becomes `ticketlab.<module>`) → `filter_allowed_keys` → hand-off to
+  `structlog.stdlib.ProcessorFormatter`. In the formatter, for structlog and third-party records
+  alike: `format_exception` (stack trace into `exc_info` at ERROR and above only; `exc_type` always)
+  → `redact` → `sanitize` → `JSONRenderer` (`json`; forced in `aws`) or `KeyValueRenderer`
+  (`console`, the local default). `format_exception` runs before `redact`, so exception messages and
+  stack traces are redacted like any other value (S-26). Values that are not strings or plain
+  numbers (dicts, lists, exception objects) are turned into text before `redact`, so nothing
+  reaches `sanitize` unredacted. Only structlog's own `_record` and `_from_structlog` keys are
+  exempt from the allow-list; any other key, `_`-prefixed or not, must be declared. structlog's `ConsoleRenderer` is not used:
+  it prints the exception again from `sys.exc_info()` on extra lines, outside `redact` and `sanitize`.
+- `ProcessorFormatter` routes third-party loggers through the formatter stage (`foreign_pre_chain`
+  adds level, logger, timestamp and service fields), so uvicorn, Celery, SQLAlchemy and botocore
+  lines are redacted, escaped and rendered like ours. Their message text becomes `event` (it is
+  free text, not a catalogue name), so the levels below keep chatty third-party lines out. One
+  handler on the root logger writes to standard output; `uvicorn`, `uvicorn.error` and the
+  `celery` loggers propagate to it. `logging.raiseExceptions` is `False`, so a failing handler
+  never makes the standard library print the raw, unredacted record to standard error.
+- Third-party levels: `uvicorn.access` disabled and uvicorn started with `--no-access-log`
+  (replaced by `ticketlab.access`); `sqlalchemy.engine` WARNING (INFO prints SQL with parameters;
+  `echo=True` is forbidden); `botocore`, `boto3`, `urllib3`, `httpx`, `httpcore`, `kombu` WARNING
+  (their DEBUG and INFO lines can contain signed URLs or headers); `celery` INFO, except
+  `celery.app.trace` WARNING (its INFO line prints the task's return value; TicketLab logs
+  `task.succeeded` itself).
 - `filter_allowed_keys` keeps only keys from the schema above and the per-event fields declared in
-  `app/infrastructure/logging/events.py`. In `aws` an unknown key is dropped; with
-  `settings.log_strict=True` (always on in tests) it raises.
-- `redact` replaces, in every string value including stack traces: JWTs (`eyJ...`), `Bearer ` values,
-  emails, `X-Amz-Signature`/`X-Amz-Credential` query parameters, `sha256=<hex>` signatures, the
-  current `X-Origin-Verify` values and, from iteration 2, DNI-shaped numbers (7 or 8 digits, with
+  `app/infrastructure/logging/events.py` (`adapter_family`; `fields`, `types`; `count`; `attempts`;
+  `ticket_type_id`, `delta`; as listed in the catalogue rows). An unknown key is dropped; with
+  `settings.log_strict=True` it raises in the caller, naming the key but never its value.
+  `log_strict` defaults to `False` everywhere, only the test fixtures turn it on
+  (`tests/factories.py`), and `AwsInfrastructure` refuses it at startup.
+- `redact` replaces, in every string value including exception messages and stack traces: JWTs
+  (`eyJ...`), `Bearer ` values, emails, `X-Amz-Signature`/`X-Amz-Credential`/`X-Amz-Security-Token`
+  query parameters, `sha256=<hex>` signatures, passwords inside connection URLs
+  (`scheme://user:password@host`), the exact values of the process's own secrets (the database,
+  Redis and RabbitMQ passwords from settings, and from Day 9 the current `X-Origin-Verify` values,
+  each also in its percent-encoded and `repr()` forms), presigned-POST form fields
+  (`x-amz-signature`, `x-amz-credential`) and,
+  from iteration 2, DNI-shaped numbers (7 or 8 digits, with
   or without dots, as a whole token) with `[REDACTED:<kind>]` (S-26). The DNI pattern may also
   catch other 7–8 digit numbers inside strings; that over-redaction is accepted, because amounts
   and counts are logged as numbers, not strings. `log_vectors.json` gains DNI vectors.
@@ -298,12 +331,26 @@ WARNING keeps its meaning.
   the one allowed module-level object: a stateless proxy, not a dependency. `app/domain/` never logs;
   it raises.
 - Log once, where the outcome is decided: either handle and log, or raise. Never log and re-raise.
-  `log.exception` appears only in the last-resort handlers (API, Celery `task_failure`, Lambda wrapper).
+  `log.exception` appears only in the last-resort handlers: the API (`RequestContextMiddleware`,
+  which answers the 500 with `request_id` only), Celery `worker_process_init` (the process then
+  exits with 78), Celery `task_failure` (with the first real task, Day 3) and the Lambda wrapper.
+  A handled `TicketLabError` is logged once by `log_handled_error`, from its class attributes
+  (`log_event`, `log_level`, `code`, `log_context`) and without a stack trace.
 - Logging must never break a request: a failing processor falls back to a minimal line
-  (`timestamp`, `level`, `event`, `request_id`) and never raises into application code.
-- Settings (`pydantic-settings`): `log_level` (default `INFO`), `log_format` (`console` or `json`),
-  `log_strict`, `service_name`, `app_version`. `AwsInfrastructure` fails at startup if `log_level`
-  is `DEBUG` or `log_format` is not `json`.
+  (`timestamp`, `level`, `event`, `request_id`) and never raises into application code. Only
+  `log_strict=True` (tests) lets the failure surface.
+- Settings (`pydantic-settings`): `log_level` (default `INFO`), `log_format` (`console` or `json`,
+  default `console`), `log_strict` (default `False`), `service_name` (default `api`; compose sets it
+  per container through `TICKETLAB_SERVICE_NAME`), `app_version` (default `dev`; the backend
+  Dockerfile sets `TICKETLAB_APP_VERSION` from the `GIT_SHA` build argument, which `make up` passes as
+  `git rev-parse --short HEAD`). With `runtime=aws`, `configure_logging` refuses `log_level=DEBUG`,
+  a `log_format` other than `json` and `log_strict=True` before it configures anything, so every
+  entry point (API, worker, Beat) fails at startup with `config.invalid` and exit status 78;
+  `AwsInfrastructure` repeats the check. The `config.invalid` line is always written directly as
+  JSON (redacted and escaped), because at that point logging is either not configured yet or
+  configured in a way that was just refused. Any other exception while configuring logging or
+  building the app also exits 78, with `reason` `logging_setup_failed` or `startup_failed`. In a
+  worker child, the exit after a failed start happens even if the log call itself fails.
 
 ### Lambdas
 
@@ -395,13 +442,15 @@ Logging is tested like any other behaviour. Tests live in `backend/tests/logging
 
 | File | Asserts |
 | --- | --- |
-| `test_redaction.py` | Every vector in `log_vectors.json` (JWT, `Bearer`, email, presigned URL, signature, origin secret) is absent from rendered output, including inside an exception message |
+| `test_redaction.py` | Every vector in `log_vectors.json` (JWT, `Bearer`, email, presigned URL and presigned-POST fields, signature, connection-URL password with and without a user, origin secret) is absent from rendered output, including inside an exception message, a chained driver error and a third-party record; one exception carrying a JWT, an email and a presigned URL leaks none of them; `Authorization`, `X-Signature`, `X-Origin-Verify`, the query string and the request body never reach a line; dicts, lists and exception objects are redacted; a percent-encoded password is redacted; `_`-prefixed keys are not exempt from the allow-list |
 | `test_allowed_keys.py` | An unknown key raises with `log_strict=True` and is dropped with `log_strict=False` |
 | `test_event_names.py` | AST scan of `app/`: the first argument of every logger call is a `LogEvent` or `AuditAction` member; no f-strings or `%` formatting in logger calls |
-| `test_access_log.py` | One `http.request.completed` per request with the route template, no query string, `X-Request-ID` echoed, health checks excluded |
-| `test_log_injection.py` | A `User-Agent` with CR, LF and ANSI escapes produces one line with the characters escaped |
-| `test_correlation.py` | A reservation request's `request_id` appears as `correlation_id` in the `expire_reservation` task log and in the outbox row |
-| `test_levels.py` | A 404 logs no WARNING or ERROR; a forced exception logs exactly one `error.unhandled` at ERROR |
+| `test_access_log.py` | One `http.request.completed` per request with the route template (`<unmatched>` for unknown paths), no query string, `X-Request-ID` generated and never taken from the client, `edge_request_id` only when well formed, health checks excluded by route (`/api/v1/health-x/...` is still logged), full template through nested routers, no context leak between requests |
+| `test_log_injection.py` | A `User-Agent` with CR, LF, NUL, NEL and ANSI escapes produces one line with the characters escaped, for both renderers; `U+2028`/`U+2029` are escaped; long values and stack traces are capped |
+| `test_correlation.py` | A reservation request's `request_id` appears as `correlation_id` in the `expire_reservation` task log and in the outbox row (Day 3, with the first real task and the outbox) |
+| `test_levels.py` | A 404 logs no WARNING or ERROR; a forced exception logs exactly one `error.unhandled` at ERROR and answers the 500 with `request_id` only; a handled `DependencyUnavailable` logs once without a stack trace; a failing processor falls back to the minimal line |
+| `test_startup.py` | Invalid settings log one `config.invalid` line (names and types, no values) and exit 78; `AwsInfrastructure` refuses `DEBUG`, `console` and `log_strict` |
+| `test_fail_closed.py` | `configure_logging` and the Celery main process refuse unsafe aws logging; an aws API in console format still writes `config.invalid` as JSON; a crash while configuring logging exits 78; a worker child exits even if its error log call raises; `log_context` cannot override `outcome` or `error_code`; `celery.app.trace` is at WARNING and `logging.raiseExceptions` is off |
 | Flow tests | Each flow in `04-flows.md` asserts its audit events through `InMemoryAuditTrail` (for example, the Tampered webhook scenario asserts `payment.mismatch` and `webhook.signature_invalid`) |
 
 Static checks in `ruff`: `G` (flake8-logging-format), `LOG` (flake8-logging), `T20` (no `print`),
