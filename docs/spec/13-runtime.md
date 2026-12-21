@@ -167,15 +167,13 @@ When GitHub moves Dependabot to a newer uv (its job logs show the version), rais
 (Dockerfile, `UV_VERSION`) needs no change here, unless the new uv writes a higher lock revision:
 then `test_lockfiles.py` fails on the next relock and the upgrade waits for Dependabot.
 
-**Open point: the CPython patch for Dependabot (2026-12-21).** Both `.python-version` files pin
+**Resolved: the CPython patch for Dependabot (2026-12-21).** Both `.python-version` files pin
 3.14.11, a patch Dependabot does not have. Its first run, on 74d0e14, selected CPython 3.14.10
-through pyenv without complaint; whether uv 0.13.7 then accepts that interpreter for a project
-pinned to 3.14.11 is still to be confirmed on the next run. Locally, uv 0.13.7 with only 3.14.10
-available stops with "No interpreter found for Python 3.14.11", and with 3.14.10 requested
-explicitly it accepts both locks. If the next Dependabot `uv` job fails that way, the fix (for
-example `.python-version` = `3.14`, keeping the patch pin in the CPython floor of
-`test_interpreter.py` and the Dockerfile tags, and moving what the weekly CPython patch check reads)
-is a separate decision.
+through pyenv without complaint, and its first `uv` run after the floor change, on 16e4fd7,
+succeeded and opened pull requests: uv 0.13.7 in Dependabot accepts the 3.14.11 pin with 3.14.10
+installed. Locally, uv 0.13.7 with only 3.14.10 available stops with "No interpreter found for
+Python 3.14.11", so Dependabot does not resolve the interpreter the way a plain `uv lock` does;
+if a later Dependabot `uv` job fails that way, reopen this point.
 
 ## Dependabot update policy
 
