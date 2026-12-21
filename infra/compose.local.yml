@@ -57,7 +57,7 @@ services:
     logging: *logging
 
   redis:
-    image: redis:7.4.12-bookworm
+    image: redis:8.4.0-bookworm
     environment:
       REDIS_PASSWORD: ${TICKETLAB_REDIS_PASSWORD:?set TICKETLAB_REDIS_PASSWORD in infra/.env}
     # S-12: password required; not published outside the Docker network. Cache only: no persistence.
