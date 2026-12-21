@@ -71,7 +71,7 @@ services:
     logging: *logging
 
   rabbitmq:
-    image: rabbitmq:4.3.7-management
+    image: rabbitmq:4.3.9-management
     # The node name (and its data directory) depends on the hostname: keep it fixed.
     hostname: rabbitmq
     environment:
