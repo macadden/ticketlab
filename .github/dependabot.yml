@@ -5,6 +5,8 @@
 # ships its requirements.txt (Day 5), npm for /frontend once frontend/package-lock.json exists (Day 6).
 version: 2
 updates:
+  # Dependabot's uv must satisfy `required-version` in both pyproject.toml and accept both locks
+  # unchanged (13-runtime.md, "uv and Dependabot"; guarded by tests/runtime/test_lockfiles.py and CI).
   - package-ecosystem: uv
     directories:
       - /backend
@@ -13,17 +15,35 @@ updates:
       interval: weekly
     open-pull-requests-limit: 5
 
-  # Base images of backend/Dockerfile (python, uv).
+  # Base images of backend/Dockerfile (python, uv). Ignore rules: 13-runtime.md, "Dependabot update
+  # policy".
   - package-ecosystem: docker
     directory: /backend
     schedule:
       interval: weekly
+    ignore:
+      # CPython stays on 3.14.x; moving to 3.15 needs an ADR (13-runtime.md, "Pinned runtime").
+      - dependency-name: python
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
 
-  # Image tags pinned in infra/compose.local.yml (postgres, redis, rabbitmq).
+  # Image tags pinned in infra/compose.local.yml (postgres, redis, rabbitmq). The integration tests
+  # read the same tags from that file, so a pull request here runs them on the new image.
   - package-ecosystem: docker-compose
     directory: /infra
     schedule:
       interval: weekly
+    ignore:
+      # PostgreSQL 16, as RDS (08-aws.md). Dependabot reads 16.16 as major.minor, so PostgreSQL's
+      # own patch releases (16.17) arrive as "minor" and stay allowed.
+      - dependency-name: postgres
+        update-types: ["version-update:semver-major"]
+      # Redis 7 (.claude/rules/infra.md; 6.2 or later for ZADD GT, 05-async.md).
+      - dependency-name: redis
+        update-types: ["version-update:semver-major"]
+      # RabbitMQ stays on 4.3 (13-runtime.md Watch log, 2026-11-10 and 2026-12-20); 4.3.x patches
+      # still arrive.
+      - dependency-name: rabbitmq
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
 
   - package-ecosystem: github-actions
     directory: /

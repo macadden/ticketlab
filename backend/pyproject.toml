@@ -18,8 +18,10 @@ dependencies = [
 
 [tool.uv]
 package = false
-# uv floor (docs/spec/13-runtime.md): an older uv refuses to run this project.
-required-version = ">=0.14.0"
+# uv floor = the uv Dependabot runs (docs/spec/13-runtime.md, "uv and Dependabot"); an older uv
+# refuses to run this project. Raising it above Dependabot's uv stops Dependabot's version and
+# security updates for uv.
+required-version = ">=0.13.7"
 
 [dependency-groups]
 dev = [

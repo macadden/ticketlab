@@ -1,14 +1,18 @@
 """Real PostgreSQL, Redis and RabbitMQ through testcontainers, built like infra/compose.local.yml.
 
-Same images, the same S-11 role bootstrap (scripts/bootstrap_db_roles.sql through the initdb hook)
-and the same S-12 credentials, on one Docker network whose aliases match the compose service names.
+The images are read from infra/compose.local.yml itself (13-runtime.md, "Dependabot update policy"),
+so a Dependabot pull request that bumps a tag there runs these tests on the new image. The same
+S-11 role bootstrap (scripts/bootstrap_db_roles.sql through the initdb hook) and the same S-12
+credentials, on one Docker network whose aliases match the compose service names.
 Host-side tests use the mapped ports; containers (the worker built from backend/Dockerfile) use the
 aliases. Without Docker every test here is skipped with an explicit reason.
 """
 
 import asyncio
+import json
 import os
 import secrets
+import subprocess
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -33,9 +37,8 @@ from app.infrastructure.settings import Settings
 from tests.factories import make_settings
 
 REPO_DIR = Path(__file__).resolve().parents[3]
-POSTGRES_IMAGE = "postgres:16.16-trixie"
-REDIS_IMAGE = "redis:7.4.12-bookworm"
-RABBITMQ_IMAGE = "rabbitmq:4.3.7-management"
+COMPOSE_FILE = REPO_DIR / "infra" / "compose.local.yml"
+COMPOSE_TIMEOUT_S = 60
 STARTUP_TIMEOUT_S = 120
 
 
@@ -43,6 +46,36 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     for item in items:
         if "tests/integration/" in str(item.path).replace("\\", "/"):
             item.add_marker(pytest.mark.integration)
+
+
+def compose_images() -> dict[str, str]:
+    """Image of each service in infra/compose.local.yml, as `docker compose config` resolves it.
+
+    `--no-interpolate` leaves the `${VAR:?}` passwords unresolved: the command needs no infra/.env
+    (there is none in CI) and never reads local secrets into the test process. Image tags must
+    therefore not use variables, which is checked here.
+    """
+    result = subprocess.run(
+        [
+            "docker",
+            "compose",
+            "--file",
+            str(COMPOSE_FILE),
+            "config",
+            "--no-interpolate",
+            "--format",
+            "json",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=COMPOSE_TIMEOUT_S,
+    )
+    assert result.returncode == 0, f"docker compose config failed:\n{result.stderr[-4000:]}"
+    services = json.loads(result.stdout)["services"]
+    images = {name: service["image"] for name, service in services.items() if "image" in service}
+    with_variables = sorted(name for name, image in images.items() if "$" in image)
+    assert not with_variables, f"image tags must not use variables: {with_variables}"
+    return images
 
 
 def docker_unavailable_reason() -> str | None:
@@ -110,6 +143,7 @@ def stack() -> Iterator[Stack]:
     reason = docker_unavailable_reason()
     if reason is not None:
         pytest.skip(reason)
+    images = compose_images()
 
     passwords = {
         name: secrets.token_hex(16)
@@ -123,7 +157,7 @@ def stack() -> Iterator[Stack]:
     }
     with Network() as network:
         postgres = (
-            DockerContainer(POSTGRES_IMAGE)
+            DockerContainer(images["postgres"])
             .with_network(network)
             .with_network_aliases("postgres")
             .with_env("POSTGRES_USER", "postgres")
@@ -141,7 +175,7 @@ def stack() -> Iterator[Stack]:
             .waiting_for(LogMessageWaitStrategy("init process complete"))
         )
         redis = (
-            DockerContainer(REDIS_IMAGE)
+            DockerContainer(images["redis"])
             .with_network(network)
             .with_network_aliases("redis")
             .with_command(f"redis-server --requirepass {passwords['redis_password']} --save ''")
@@ -149,7 +183,7 @@ def stack() -> Iterator[Stack]:
             .waiting_for(LogMessageWaitStrategy("Ready to accept connections"))
         )
         rabbitmq = (
-            DockerContainer(RABBITMQ_IMAGE)
+            DockerContainer(images["rabbitmq"])
             .with_network(network)
             .with_network_aliases("rabbitmq")
             .with_kwargs(hostname="rabbitmq")

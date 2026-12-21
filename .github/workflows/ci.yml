@@ -1,8 +1,8 @@
 # CI (docs/spec/09-roadmap.md Day 1C; 11-security.md baseline; 13-runtime.md R-06).
 # Lint and every test (backend unit, logging, security, runtime and testcontainers integration;
-# Lambdas), the runtime guard tests, pip-audit for backend/ and lambdas/, npm audit once the
-# frontend exists, and gitleaks over the full history. Actions are pinned by commit SHA (Dependabot
-# keeps them current); the job token is read-only.
+# Lambdas), the runtime guard tests, both locks checked with Dependabot's uv, pip-audit for
+# backend/ and lambdas/, npm audit once the frontend exists, and gitleaks over the full history.
+# Actions are pinned by commit SHA (Dependabot keeps them current); the job token is read-only.
 name: ci
 
 on:
@@ -19,6 +19,9 @@ concurrency:
 
 env:
   UV_VERSION: "0.14.0"
+  # The uv Dependabot runs (13-runtime.md, "uv and Dependabot"); the `required-version` floor in
+  # both pyproject.toml. Same value as DEPENDABOT_UV_VERSION in tests/runtime/test_lockfiles.py.
+  DEPENDABOT_UV_VERSION: "0.13.7"
   # Same release as the gitleaks hook in .pre-commit-config.yaml (pinned there by commit).
   GITLEAKS_VERSION: "8.30.1"
   # SHA-256 of gitleaks_8.30.1_linux_x64.tar.gz, pinned here (checked 2026-12-20 against the
@@ -54,6 +57,17 @@ jobs:
 
       - name: Runtime guard tests (13-runtime.md)
         run: cd backend && uv run pytest -q -m runtime
+
+      # Dependabot's uv must accept both locks unchanged, or its version and security updates for
+      # uv stop (13-runtime.md, "uv and Dependabot"). `--python 3.14` keeps this check independent
+      # of the patch pinned in .python-version.
+      - name: Locks accepted by Dependabot's uv
+        if: ${{ !cancelled() }}
+        run: |
+          for project in backend lambdas; do
+            echo "uv ${DEPENDABOT_UV_VERSION} lock --check: $project"
+            (cd "$project" && uvx --from "uv==${DEPENDABOT_UV_VERSION}" uv lock --check --python 3.14)
+          done
 
       # The audits and the secret scan run even when an earlier step failed, so one run shows
       # every finding.
