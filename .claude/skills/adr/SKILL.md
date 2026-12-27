@@ -12,4 +12,5 @@ Decision: $ARGUMENTS
 2. File name `docs/adr/NNNN-short-kebab-title.md`. Sections: Status (proposed or accepted), Context, Decision, Alternatives considered (each with why it was rejected), Consequences.
 3. Ground every claim in the spec (`docs/spec/`) or in a cited source. Cost or Free plan claims need an official AWS link and the check date; do not quote prices from memory.
 4. Keep it to one page. Link the spec section it affects and update that section if the decision changes it.
-5. The Definition of done requires at least six ADRs; mention how many exist after this one.
+5. For a new decision (not a planned ADR that records one the spec already made, nor one already reviewed as part of a plan), run the draft through `plan-review-agent` as in section 2 ("Plan review") of `.claude/skills/roadmap-day/SKILL.md`. Until the user decides, the status stays `proposed` and the spec is not changed.
+6. The Definition of done requires at least six ADRs; mention how many exist after this one.

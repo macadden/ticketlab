@@ -81,6 +81,7 @@ Project skills live in `.claude/skills/<name>/SKILL.md`, subagents in `.claude/a
 | Not sure where to start | `/goals <goal>` (dispatcher) |
 | Implement a day of `09-roadmap.md` | `/roadmap-day <n>` |
 | Use case across the stack | `feature` |
+| Plan, ADR draft or recommendation, before the user sees it | `plan-review-agent` (read-only, two rounds at most; never replaces the user's OK) |
 | Endpoint, schema, dependency, service | `backend-endpoint` → `api-contract-agent` |
 | New port or AWS adapter | `port-adapter` |
 | Celery task, outbox, Redis script | `celery-task` → `async-review-agent` |
