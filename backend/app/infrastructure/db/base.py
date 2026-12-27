@@ -1,4 +1,4 @@
-"""Declarative base for ORM models (models arrive on Day 2).
+"""Declarative base for ORM models (models.py).
 
 Constraints get deterministic names so repositories can map them to domain errors
 (15-errors.md, principle 6: `uq_reservations_buyer_event_held` -> ReservationAlreadyActive).

@@ -11,6 +11,7 @@ from sqlalchemy import pool
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from app.infrastructure.db import models  # noqa: F401 - registers every table on Base.metadata
 from app.infrastructure.db.base import Base
 from app.infrastructure.db.engine import connect_args, database_url
 from app.infrastructure.settings import Settings, load_settings
@@ -31,7 +32,9 @@ def run_migrations_offline(settings: Settings) -> None:
 
 
 def do_run_migrations(connection: Connection) -> None:
-    context.configure(connection=connection, target_metadata=target_metadata)
+    context.configure(
+        connection=connection, target_metadata=target_metadata, compare_server_default=True
+    )
     with context.begin_transaction():
         context.run_migrations()
 
@@ -40,6 +43,7 @@ async def run_migrations_online(settings: Settings) -> None:
     engine = create_async_engine(
         database_url(settings, migrator=True),
         connect_args=connect_args(settings),
+        hide_parameters=True,  # S-26, as in the app engine
         poolclass=pool.NullPool,
     )
     try:

@@ -1,0 +1,36 @@
+"""Domain events written to the outbox (docs/spec/03-domain.md, "Domain events")."""
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from enum import StrEnum
+
+from app.domain.events import Event, TicketType
+
+
+class DomainEventType(StrEnum):
+    EVENT_UPDATED = "EventUpdated"
+
+
+@dataclass(frozen=True, slots=True)
+class DomainEvent:
+    type: DomainEventType
+    payload: Mapping[str, str | int | None]
+
+
+def event_updated(event: Event, ticket_types: Sequence[TicketType]) -> DomainEvent:
+    """The full search document, so the indexer never calls back into the API (F5)."""
+    return DomainEvent(
+        type=DomainEventType.EVENT_UPDATED,
+        payload={
+            "event_id": str(event.id),
+            "version": event.version,
+            "title": event.title,
+            "description": event.description,
+            "city": event.city,
+            "venue": event.venue,
+            "starts_at": event.starts_at.isoformat(),
+            "status": event.status.value,
+            "poster_key": event.poster_key,
+            "min_price_cents": min((t.price_cents for t in ticket_types), default=None),
+        },
+    )

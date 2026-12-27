@@ -6,8 +6,8 @@
 --   TICKETLAB_DB_NAME, and TICKETLAB_DB_APP_SCRAM / TICKETLAB_DB_MIGRATOR_SCRAM: SCRAM-SHA-256
 --   verifiers computed on the client by scripts/scram_verifier.pl. The server never receives a
 --   cleartext password, so none can reach its logs (log_statement=ddl on RDS).
--- Table grants for ticketlab_app (SELECT/INSERT/UPDATE, DELETE only on event_staff) are added with
--- the tables on Day 2.
+-- Table grants for ticketlab_app (SELECT/INSERT/UPDATE, DELETE only on event_staff and
+-- ticket_types) are in the Alembic migration that creates each table.
 
 \set ON_ERROR_STOP on
 \getenv db_name TICKETLAB_DB_NAME

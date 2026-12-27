@@ -40,6 +40,8 @@ def create_app_engine(settings: Settings) -> AsyncEngine:
     return create_async_engine(
         database_url(settings),
         connect_args=connect_args(settings),
+        # Bound values (emails, subjects, titles) never enter an exception or a stack trace (S-26).
+        hide_parameters=True,
         pool_size=POOL_SIZE,
         max_overflow=MAX_OVERFLOW,
         pool_pre_ping=True,

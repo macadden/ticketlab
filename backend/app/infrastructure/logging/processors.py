@@ -120,6 +120,14 @@ def format_exception(_logger: object, _method: str, event_dict: EventDict) -> Ev
 # Each pattern is replaced by [REDACTED:<kind>] (S-26). Order matters: a DSN or a presigned URL can
 # contain something email-shaped, so they run before the email pattern.
 _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    # PostgreSQL's DETAIL quotes the row ("Failing row contains (...)"), which may span lines: drop
+    # everything up to the next part of the traceback.
+    (
+        re.compile(
+            r"\bDETAIL:.*?(?=\n\[SQL:|\n\nThe above exception|\n\nDuring handling|\Z)", re.DOTALL
+        ),
+        "DETAIL: [REDACTED:detail]",
+    ),
     (re.compile(r"\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*"), "[REDACTED:jwt]"),
     (re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+"), "Bearer [REDACTED:bearer]"),
     # Query parameters of presigned URLs (X-Amz-Signature=...) and the same names as presigned-POST
