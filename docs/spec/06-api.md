@@ -11,7 +11,7 @@ are generated from.
 
 | Method and path | Who | Use case | Notes |
 | --- | --- | --- | --- |
-| `POST /api/v1/auth/dev-token` | none, `local` only | CU-01 | Body `{email, groups}` (`groups` ⊆ `["organizer"]`); returns an HS256 access token with the claims in Authentication. Not registered in `aws` |
+| `POST /api/v1/auth/dev-token` | none, `local` only | CU-01 | Body `{email, groups}` (`groups` ⊆ `["organizer"]`); 200 `{access_token, token_type: "Bearer", expires_in: 900}` with `Cache-Control: no-store`; an HS256 access token with the claims in Authentication. Not registered in `aws` |
 | `GET /api/v1/me` | authenticated | CU-01 | `{id, email, roles}` of the caller (provisioned by `get_current_user` if new, F0); repeats the pending door-assignment check idempotently |
 | `POST /api/v1/events` | organizer | CU-02 | Body `{title, description, city, venue, starts_at, on_sale_at?}` (`starts_at` in the future, `on_sale_at < starts_at`); creates `DRAFT`. From iteration 2 also `queue_enabled?` and `identity_lead_hours?` (0–720, default 24): `queue_enabled` defaults to `true` when `on_sale_at` is set, unless sent as `false`; `queue_enabled = true` without `on_sale_at`, or an identity cutoff (`on_sale_at - identity_lead_hours`) that is not in the future, answers 422 `validation_error` (S-21) |
 | `PATCH /api/v1/events/{id}` | organizer (owner) | CU-02 | `DRAFT`: `title`, `description`, `city`, `venue`, `starts_at`, `on_sale_at` (from iteration 2 also `queue_enabled` and `identity_lead_hours`, with the same rules as on create). `PUBLISHED`: `title`, `description`, `city`, `venue` only (409 `event_not_editable` for the dates, `queue_enabled` and `identity_lead_hours`); emits `EventUpdated` when published |
@@ -47,7 +47,7 @@ are generated from.
 | `GET /api/v1/me/notifications` | authenticated | CU-10 | Reads DynamoDB by the caller's `users.id` |
 | `POST /api/v1/me/notifications/{sk}/read` | authenticated | CU-10 | `sk` URL-encoded (it contains `#` and `:`), at most 100 characters; conditional update on the caller's own key, 404 for an unknown `sk` |
 | `GET /api/v1/me/door-events` | authenticated | CU-11 | Events where the caller is assigned door staff; repeats the pending `door_access` sync (F6) |
-| `GET /api/v1/health` · `GET /api/v1/health/ready` | none | — | Liveness; readiness checks DB, Redis, RabbitMQ (one probe at a time, outcome reused for 5 s, so the request rate never becomes the probe rate); no version or dependency details in the body. Exempt from `X-Origin-Verify` and rate limits so the container healthcheck works; never exposed beyond that |
+| `GET /api/v1/health` · `GET /api/v1/health/ready` | none | — | Liveness; readiness checks DB, Redis, RabbitMQ (one probe at a time, outcome reused for 5 s, so the request rate never becomes the probe rate); no version or dependency details in the body. No rate limit. In `aws` they answer only to the container healthcheck (loopback socket peer), without `X-Origin-Verify`; any other peer passes the origin check first and then gets 404 `not_found` (S-01) |
 | `POST /checkin` | Cognito JWT + `door_access` | CU-11 | API Gateway → Lambda, see F4 |
 | `POST /api/v1/dev/checkin` | dev token, `local` only | CU-11 | Local shim that invokes the `checkin` handler module against DynamoDB Local; not registered in `aws` |
 | `POST /api/v1/graphql` | public | CU-13 | Iteration 2 |
@@ -60,7 +60,7 @@ No Lambda calls back into the API: everything a Lambda needs travels in its even
   `email`, `email_verified`, `groups`), and then resolves or provisions the caller as in F0
   (`04-flows.md`). Everything after it works with `users.id` (UUIDv7); the token's `sub` never leaves
   the authentication dependency except as `users.auth_subject` (S-28, ADR 0010).
-  - `DevTokenVerifier` (local): HS256 with `jwt_dev_secret`; claims `iss = "urn:ticketlab:dev"`,
+  - `DevTokenVerifier` (local): HS256 with `jwt_dev_secret` (at least 32 characters, RFC 7518 §3.2; required by the local API, held by no other process, refused in `aws`); claims `iss = "urn:ticketlab:dev"`,
     `sub`, `token_use = "access"`, `client_id = "ticketlab-dev"`, `email`, `email_verified = true`,
     `cognito:groups`, `iat`, `exp = iat + 15 min`: the same claim names as a Cognito access token after
     `pre_token`.
@@ -84,8 +84,28 @@ No Lambda calls back into the API: everything a Lambda needs travels in its even
 - Every authenticated user is a buyer. `require_role("organizer")` checks `cognito:groups`; the group
   is granted only by `scripts/grant_organizer.py` run by an administrator.
 - Door staff is checked against `door_access`, never against a group.
-- Dependencies run as a chain (Chain of Responsibility): request id → `X-Origin-Verify` → rate limit
-  → authentication → role → ownership. Each one stops the request on failure.
+- Checks run as a chain (Chain of Responsibility): request id → `X-Origin-Verify` → client address →
+  `Host` → body guard (pure ASGI middlewares), then IP bucket → authentication → identity bucket →
+  role (`require_caller(policy, role)` in `app/api/deps.py`) → ownership (in the service, which knows
+  the resource). Each one stops the request on failure. The IP bucket runs before authentication, so
+  requests with bad tokens are limited too; the identity bucket needs the resolved caller.
+- Refusals that come **before** the IP bucket, in order. This is the complete list; they spend no
+  budget, read no data and are bounded by the 64 KB body limit and API Gateway throttling. Anything
+  else, field validation (422) included, comes after it (`test_s05_before_the_ip_bucket.py`):
+  1. `X-Origin-Verify` missing or wrong, `aws` only: 403 `forbidden`.
+  2. A health route from a peer that is not loopback, `aws` only: 404 `not_found`.
+  3. `Host` not trusted: 400 `malformed_request`.
+  4. Body over 64 KB: 413 `payload_too_large`.
+  5. Body that is not `application/json`: 415 `unsupported_media_type`.
+  6. Unknown route: 404 `not_found`; known route with another method: 405 `method_not_allowed`.
+  7. Malformed JSON, on routes that take a body: 400 `malformed_request`. FastAPI parses the body
+     before it runs any dependency (accepted 2026-12-27: the only cost is parsing up to 64 KB).
+  8. No usable `CloudFront-Viewer-Address`, `aws` only: 403 `forbidden`, because the bucket has no key.
+
+  The list covers HTTP requests that reach the application. Before that, uvicorn itself answers a
+  plain-text 400 to bytes it cannot parse as HTTP (for example a bad `Content-Length`) and an empty
+  403 to a WebSocket upgrade (there are no WebSocket routes); neither has an access line or an
+  `X-Request-ID`. A client that leaves while sending its body gets no answer (access line 499).
 - The frontend uses Cognito Managed Login with Authorization Code + PKCE (RFC 9700) and requests
   only the `openid email` scopes; access tokens last 15 minutes. Logout revokes the refresh token at
   `/oauth2/revoke` and then redirects to the Managed Login `/logout` endpoint (F0 step 9).
@@ -95,37 +115,58 @@ No Lambda calls back into the API: everything a Lambda needs travels in its even
 
 ## Hardening (see `11-security.md`)
 
-- Middleware rejects requests without a valid `X-Origin-Verify` in `aws` (S-01).
+- `OriginVerifyMiddleware` (pure ASGI, inside `RequestContextMiddleware`) rejects requests without a
+  valid `X-Origin-Verify` in `aws` with 403 `forbidden` and audits `origin.rejected` (S-01). The value
+  is compared with every accepted one in constant time; a repeated header is refused.
+- `trusted_hosts` accepts exact host names only; the API refuses to start in `aws` without the API
+  Gateway host or without `origin_verify_secret`.
 - `TrustedHostMiddleware` with the API Gateway host, `api` (internal calls, F2) and `localhost`
   (container healthcheck); no `CORSMiddleware`. CloudFront sends the API Gateway host to its origin
   (managed origin request policy `AllViewerExceptHostHeader`); the `Host` actually seen behind the VPC
   link is confirmed on Day 9 (verification V-02 in `09-roadmap.md`), and the list is adjusted if it
-  differs (never `*`).
-- `X-Origin-Verify` is required in `aws` on every route except `/api/v1/health*` (S-01); internal
+  differs (never `*`). It is our own class, not Starlette's, so an unknown host answers 400
+  `malformed_request` as problem details.
+- `X-Origin-Verify` is required in `aws` on every route. The only exemption is the two health routes
+  when the socket peer is loopback. The peer is the real one: uvicorn runs with `--no-proxy-headers`
+  and no forwarded header is read, so `X-Forwarded-For: 127.0.0.1` changes nothing (S-01). Internal
   callers (the fake gateway task) send it too.
+- No trailing-slash redirects (`redirect_slashes=False`): the `Location` would carry the API Gateway
+  host over `http://`. Such a path answers 404 `not_found`.
 - `docs_url=None`, `redoc_url=None`, `openapi_url=None` in `aws` (S-15).
 - Every request and response model is a Pydantic model with `model_config = ConfigDict(extra="forbid")`
   for requests and an explicit `response_model`; separate models per operation (S-09).
 - Strings, lists and numbers are bounded (`max_length`, `max_items`, `ge`/`le`).
 - Client IP for rate limiting comes from `CloudFront-Viewer-Address` (`<ip>:<port>`, IPv6 in brackets
   or not; parse with `ipaddress`). In `aws` a request to a rate-limited route without a parseable
-  header is rejected (403 `forbidden`, fail closed); in `local` the socket peer address is used. From
+  header is rejected (403 `forbidden`, fail closed; `authz.denied` with reason `client_address_missing`); in `local` the socket peer address is used. From
   iteration 2, risk signals use `CloudFront-Viewer-ASN` and `CloudFront-Viewer-JA4-Fingerprint`
   (`12-bot-defense.md`).
 
 ## Rate limits (GCRA, independent buckets, S-05)
 
-| Routes | Per identity | Per IP |
-| --- | --- | --- |
-| `POST /reservations` | 5/min | 20/min |
-| Other authenticated `POST`, `PUT`, `PATCH`, `DELETE` | 30/min | 60/min |
-| Authenticated `GET` | 120/min | 240/min |
-| Public `GET` (search, event detail) | — | 120/min |
-| `PUT /organizer/events/{id}/door-staff` | 30/hour per organizer | 60/hour |
-| `POST /me/identity-verification` (iteration 2) | 3/day | 60/min |
-| `GET /events/{id}/queue/me` (iteration 2) | 6/min | 240/min |
-| `POST /auth/dev-token` (`local`) | — | 30/min |
-| Webhooks (payments; identity from iteration 2), health | none (HMAC or exempt) | none |
+| Routes | Policy | Per identity | Per IP |
+| --- | --- | --- | --- |
+| `POST /reservations` | `reserve` | 5/min | 20/min |
+| Other authenticated `POST`, `PUT`, `PATCH`, `DELETE` | `write` | 30/min | 60/min |
+| Authenticated `GET` | `read` | 120/min | 240/min |
+| Public `GET` (search, event detail) | `public_read` | — | 120/min |
+| `PUT /organizer/events/{id}/door-staff` | `door_staff` | 30/hour per organizer | 60/hour |
+| `POST /me/identity-verification` (iteration 2) | `identity_verification` | 3/day | 60/min |
+| `GET /events/{id}/queue/me` (iteration 2) | `queue_status` | 6/min | 240/min |
+| `POST /auth/dev-token` (`local`) | `dev_token` | — | 30/min |
+| Webhooks (payments; identity from iteration 2), health | — | none (HMAC or exempt) | none |
+
+- A row is one named policy (`RateLimitPolicy` in `app/infrastructure/rate_limit.py`), and all its
+  routes share one budget: `write` is 30 per minute over every route of its row together, not 30 each.
+- Keys: `rl:id:{identity_hash}:{policy}` and `rl:ip:{ip_hash}:{policy}` (`05-async.md`), always two
+  separate buckets. Only the keyed `ip_hash` reaches Redis, never the raw IP. IPv6 clients
+  share one bucket per /64 network, because one customer can use every address in it; IPv4 is per
+  address (`14-logging.md`, "Client network").
+- The burst equals the limit: an idle caller can send the whole limit at once and then one request
+  per `period / limit`. Its first window can therefore reach almost twice the limit (30 at once plus
+  about 30 refilled in the next minute); the sustained rate is the limit.
+- A refused request costs nothing and answers 429 with the exact wait in `Retry-After`. Redis
+  unreachable answers 503 (S-27).
 
 ## Error format
 
@@ -151,7 +192,7 @@ Unhandled exceptions answer 500 `internal_error` with only `type`, `title`, `sta
 ## Conventions
 
 - JSON in `snake_case`. Money as integer `*_cents` plus `currency: "ARS"`. Datetimes in ISO 8601 UTC.
-- Pagination: `page` (1-based, ≤ 50) and `page_size` (≤ 50); responses carry `items`, `page`, `total`.
+- Pagination: `page` (1-based, ≤ 50, default 1) and `page_size` (≤ 50, default 20); responses carry `items`, `page`, `total`.
 - Poster URLs are relative (`/` + `poster_key`, served by CloudFront under `/posters/*`, F7).
 - Every response, including errors, includes `X-Request-ID` (generated by the API, never taken from the client) for log correlation (`14-logging.md`).
 - Never return `jti`, `raw_payload`, presigned upload policies after use, other users' emails, or

@@ -157,13 +157,13 @@ published events, using a short Redis lock `lock:reconcile` to avoid overlapping
 | Key | Type | TTL | Use |
 | --- | --- | --- | --- |
 | `stock:{ticket_type_id}` | int | none | Available units; changed only by Lua scripts, `reconcile_stock` and publish |
-| `rl:id:{identity_hash}:{route}` | GCRA state | bucket period | Rate limit per identity (Lua GCRA) |
-| `rl:ip:{ip_hash}:{route}` | GCRA state | bucket period | Independent bucket per client IP from `CloudFront-Viewer-Address` |
+| `rl:id:{identity_hash}:{policy}` | GCRA state | at most the bucket period | Rate limit per identity (Lua GCRA); `policy` is a row of the `06-api.md` rate limit table, shared by its routes |
+| `rl:ip:{ip_hash}:{policy}` | GCRA state | at most the bucket period | Independent bucket per client IP, or per /64 for IPv6 (keyed hash only, never the raw IP) from `CloudFront-Viewer-Address` |
 | `wr:{event_id}:queue` | sorted set | until event end | Cache of the waiting room, one member per identity (S-21, S-30): a drawn entry scores its `position`, a late entry `10**12` + microseconds from `on_sale_at` to `joined_at`; written only with `ZADD GT` and rebuilt from `queue_entries` (F8) |
 | `wr:{event_id}:drawn` | string | until event end | `queue_drawn_at` in epoch ms, set after the cache is loaded; missing while `queue_drawn_at` is set means the cache must be rebuilt (iteration 2) |
 | `lock:wr:{event_id}:load` | string | 30 s (`SET NX EX 30`) | One cache load at a time; the expiry frees the queue if a loader crashes (iteration 2) |
 | `abandon:{event_id}:{identity_hash}` | int | 30 min, reset on every increment (`INCR` then `EXPIRE 1800`) | Expired or cancelled reservations; ≥ 2 blocks reserving (S-23) |
-| `risk:ja4ip:{sha256}` | HyperLogLog | 10 min | Distinct identities per JA4 + IP (S-24) |
+| `risk:ja4ip:{sha256}` | HyperLogLog | 10 min | Distinct identities per JA4 + client network (S-24; `14-logging.md`, "Client network") |
 | `cache:event:{id}` | JSON | 60 s | Event detail; deleted on edit or publish |
 | `cache:search:{sha1(query)}` | JSON | 60 s | Search results |
 | `lock:reconcile` | string | 60 s | Mutual exclusion for `reconcile_stock` |

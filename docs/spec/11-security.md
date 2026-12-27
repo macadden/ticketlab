@@ -20,7 +20,7 @@ EC2 security group.
 
 | ID | Threat | OWASP | Required control |
 | --- | --- | --- | --- |
-| S-01 | Cleartext CloudFront → origin hop; any CloudFront distribution can reach a prefix-list-only origin | API8 | CloudFront → API Gateway → VPC link → EC2. FastAPI middleware and the `checkin` Lambda reject requests without a valid `X-Origin-Verify` (constant-time compare, two values accepted during rotation); only `/api/v1/health*` is exempt, for the container healthcheck |
+| S-01 | Cleartext CloudFront → origin hop; any CloudFront distribution can reach a prefix-list-only origin | API8 | CloudFront → API Gateway → VPC link → EC2. FastAPI middleware and the `checkin` Lambda reject requests without a valid `X-Origin-Verify` (constant-time compare, two values accepted during rotation); only `/api/v1/health*` from a loopback socket peer is exempt, for the container healthcheck, and for any other peer those routes answer 404. The peer is never taken from a forwarded header (`uvicorn --no-proxy-headers`) |
 | S-02 | Door staff of one organiser validates tickets of another event | API1, API5 | Per-event door assignment (CU-15). `checkin` requires the item `door_access(event_id, staff_subject = token sub)` |
 | S-03 | Forged, replayed or underpaid webhook | API10 | HMAC over `timestamp + "." + raw_body`, 300 s tolerance, payment must exist and be `PENDING`, amount and currency must equal the payment's (copied from the reservation); an approved payment that fails any check is refunded, never applied |
 | S-04 | ReportLab markup injection (file read, CVE-2023-33733) | API7 | `xml.sax.saxutils.escape` on every user-supplied string before `Paragraph`, `reportlab>=4`, no `<img>` from data, IMDSv2 required |
@@ -30,7 +30,7 @@ EC2 security group.
 | S-08 | Token theft through XSS | API2 | Tokens in memory only; strict CSP; no `dangerouslySetInnerHTML`; 15-minute access tokens; logout revokes the refresh token (`/oauth2/revoke`) and ends the Managed Login session (`/logout`) |
 | S-09 | Mass assignment / excessive data exposure | API3 | Per-operation Pydantic models with `extra="forbid"`; explicit `response_model`; `jti`, `raw_payload`, `organizer_id` of others never returned |
 | S-10 | Expensive search queries, deep paging | API4 | `simple_query_string`, `q` ≤ 100 chars, `page` ≤ 50, `page_size` ≤ 50; cache only public data with normalised keys |
-| S-11 | Over-privileged database user | API8 | `ticketlab_migrator` (DDL, used only by Alembic), `ticketlab_app` (SELECT/INSERT/UPDATE on app tables, no DDL, DELETE only on `event_staff`), `statement_timeout=5s`, `idle_in_transaction_session_timeout=30s`, RDS parameter `log_statement=ddl` |
+| S-11 | Over-privileged database user | API8 | `ticketlab_migrator` (DDL, used only by Alembic), `ticketlab_app` (SELECT/INSERT/UPDATE on app tables, no DDL, DELETE only on `event_staff` and `ticket_types`), `statement_timeout=5s`, `idle_in_transaction_session_timeout=30s`, RDS parameter `log_statement=ddl` |
 | S-12 | Default broker and cache credentials, exposed ports | API8 | RabbitMQ: delete `guest`, user `ticketlab` on vhost `ticketlab`; Redis: `requirepass` / ACL user; in `compose.aws.yml` only `api` publishes a port (8000, reachable only from the VPC link security group), RabbitMQ and Redis publish none; management UI via SSM port forwarding |
 | S-13 | Out-of-order or duplicated events | — | OpenSearch `version_type=external` with `events.version`; conditional `PutItem` in notifications; Lambdas validate `source="ticketlab.core"` and the detail schema |
 | S-14 | JWT confusion between session and ticket tokens | API2 | Session: `algorithms=["RS256"]`, `iss`, `client_id`, `token_use=access`. Ticket: `algorithms=["EdDSA"]`, `typ="tl-ticket+jwt"`, `iss="ticketlab"`, `aud="ticketlab-door"`, `kid` |
@@ -87,6 +87,8 @@ From iteration 2 (Turnstile), add `https://challenges.cloudflare.com` to `script
 | --- | --- |
 | The fake gateway lets a buyer approve their own payment | It is the simulated provider; route exists only with `fake_gateway_enabled`; the webhook never trusts the buyer |
 | The fake identity provider lets a user approve their own DNI verification (iteration 2) | It is the simulated provider, like the fake gateway; the route exists only with `fake_kyc_enabled`; state changes only through the signed webhook, never the browser; a real provider replaces the adapter behind `IdentityVerifier` |
+| Malformed JSON is refused before the IP bucket (S-05) | FastAPI parses the body before any dependency; the cost is parsing at most 64 KB, and API Gateway throttles (`06-api.md`, 2026-12-27) |
+| IPv6 is limited and logged per /64 (S-05, S-26) | Addresses of one /64 look the same in the logs, and a client holding a /56 or /48 still gets 256 or 65,536 IP buckets; the identity bucket is the limit that holds on authenticated routes (2026-12-27) |
 | API Gateway default URL reachable without CloudFront | Blocked by `X-Origin-Verify`; removing it needs a custom domain |
 | No AWS WAF | ~USD 6–8/month of credits; throttling and Redis limits cover the academic scope; Shield Standard is included |
 | Single EC2, Single-AZ RDS | Cost |

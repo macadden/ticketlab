@@ -91,6 +91,7 @@ publisher that calls Lambda modules) run the blocking call in a worker thread wi
 | `SecretsProvider` | App secrets and DB credentials | `.env` file | Secrets Manager (`ticketlab/app` and `ticketlab/edge`, `08-aws.md`) |
 | `TokenVerifier` | Verify session JWTs and return a `Principal` (`issuer`, `subject`, `email`, `email_verified`, `groups`) | `DevTokenVerifier` (HS256, `iss = urn:ticketlab:dev`) | `CognitoTokenVerifier` (RS256, JWKS) |
 | `TicketSigner` | Sign QR tokens | Ed25519 key from `.env` | Ed25519 key from Secrets Manager |
+| Persistence: `Transactions`, `UnitOfWork`, `UserRepository`, `EventRepository`, `Outbox` (`app/ports/persistence.py`) | One transaction per use case and the repositories inside it | SQLAlchemy on PostgreSQL (`app/infrastructure/db/unit_of_work.py`) | The same classes on RDS |
 | `PaymentGateway` | Start a payment, return redirect URL | Fake gateway router | Same fake gateway |
 | `IdentityVerifier` (iteration 2) | `start_verification(user_id, dni) -> VerificationSession` (`{verification_id, redirect_url}`); the result arrives through the signed identity webhook (F9) | `FakeIdentityVerifier` (`/fake-kyc` router, only with `fake_kyc_enabled`) | Same fake provider; a real provider adapter is future work |
 | `AuditTrail` | Record audit events (`14-logging.md`) | `StructlogAuditTrail` (stdout) | `StructlogAuditTrail` (stdout → CloudWatch through `awslogs`) |
@@ -203,7 +204,7 @@ backend/
     api/v1/              # routers + schemas/
     api/deps.py          # session, current user (Principal → users.id), roles, rate limit
     api/errors.py        # TicketLab exceptions → problem details (15-errors.md)
-    api/middleware.py    # RequestContextMiddleware: request id, access log
+    api/middleware.py    # request id and access log, origin, client address, host, body guard
     domain/              # entities and rules, no IO
     services/            # use cases: ReserveTickets, ConfirmPayment...
     ports/               # Protocols

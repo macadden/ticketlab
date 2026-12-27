@@ -78,8 +78,8 @@ External service (not AWS, iteration 2): Cloudflare Turnstile, free plan, used o
 - **`ticketlab/app`** (JSON, read only by EC2): `db_app_password`, `db_migrator_password`,
   `qr_signing_kid` and `qr_private_key` (Ed25519 PEM), `webhook_hmac_secrets` (list: current,
   previous), `rabbitmq_password`, `redis_password`, and from iteration 2 `turnstile_secret`,
-  `admission_secret`, `dni_pepper` and `kyc_webhook_hmac_secrets` (list: current, previous),
-  `jwt_dev_secret` (unused in AWS, keeps the shape identical). `dni_pepper` and
+  `admission_secret`, `dni_pepper` and `kyc_webhook_hmac_secrets` (list: current, previous).
+  `jwt_dev_secret` is not in it: `Settings` refuses that value when `runtime=aws` (S-15). `dni_pepper` and
   `kyc_webhook_hmac_secrets` never go in `ticketlab/edge`: no Lambda needs them, and keeping the
   identity webhook secret apart from `webhook_hmac_secrets` means a leak of one cannot forge the
   other (S-29).

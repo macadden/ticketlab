@@ -10,7 +10,7 @@ in `11-security.md`.
 | --- | --- | --- |
 | S-22 One identity per person; limits per identity and payment method | MVP (Days 2, 3, 4, 8) | The control against multiple accounts |
 | S-23 Abandonment penalty | MVP (Day 3) | One Redis counter in an existing task |
-| GCRA rate limits per IP and per identity | MVP (Day 3) | Replaces the fixed-window limits |
+| GCRA rate limits per IP and per identity | MVP (script and general policies on Day 2, `reserve` on Day 3) | Replaces the fixed-window limits |
 | S-21 Virtual waiting room: pre-queue lottery and identity cutoff | Iteration 2 (CU-17) | Largest block: backend, frontend and tests |
 | S-29 One verified DNI per account | Iteration 2 (CU-18) | Prerequisite of the queue's identity cutoff; simulated provider |
 | S-30 Draw integrity | Iteration 2 (CU-17) | Part of the waiting room |
@@ -133,7 +133,7 @@ circumventing such controls unlawful; it is the reference model, not a jurisdict
 | Signal | Source | Points |
 | --- | --- | --- |
 | Hosting/datacenter ASN | `CloudFront-Viewer-ASN` vs. `settings.datacenter_asns` (e.g. 16509, 14618, 15169, 396982, 8075, 14061, 16276, 24940) | 2 |
-| > 3 identities with the same JA4 + IP in 10 min | `CloudFront-Viewer-JA4-Fingerprint` + `CloudFront-Viewer-Address`, counted in `risk:ja4ip:{sha256}` (HyperLogLog, TTL 10 min) | 2 |
+| > 3 identities with the same JA4 + IP in 10 min | `CloudFront-Viewer-JA4-Fingerprint` + `CloudFront-Viewer-Address`, counted in `risk:ja4ip:{sha256}` (HyperLogLog, TTL 10 min); the IP takes the same network form as `ip_hash` (IPv4 address, or IPv6 /64; `14-logging.md`, "Client network") | 2 |
 | Reservation < 1 s after admission token issue | `iat` of the admission token | 2 |
 | One previous abandonment in this event | `abandon:*` | 1 |
 

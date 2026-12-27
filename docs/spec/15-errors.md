@@ -70,7 +70,7 @@ class TicketLabError(Exception):
     http_status: ClassVar[int]
     title: ClassVar[str]                      # fixed English title
     detail_template: ClassVar[str | None] = None
-    log_event: ClassVar[str]                  # event name from 14-logging.md
+    log_event: ClassVar[str | None]           # event name from 14-logging.md; None = access line only
     log_level: ClassVar[LogLevelName]         # "info" | "warning" | "error" | "critical", per family below
     retryable: ClassVar[bool] = False         # Celery autoretry only when True
 
@@ -80,6 +80,12 @@ class TicketLabError(Exception):
 
 `params` fill `detail_template` and go to the client; `log_context` goes only to the log and still
 passes the log allow-list. Neither may hold personal data, tokens or user-written text.
+
+`log_event = None` is allowed only for `NotFound` and the `RequestError` classes behind
+`malformed_request`, `idempotency_key_required`, `method_not_allowed`, `payload_too_large` and
+`unsupported_media_type`, a list pinned by `test_errors_registry.py`; never for `AccessError` or
+`InfrastructureError`. A class whose event is an `AuditAction` also declares its `operation`
+(`14-logging.md`), which the raiser may override when one class serves several operations.
 
 ```
 TicketLabError
@@ -112,7 +118,7 @@ in the frontend.
 
 | Code | Status | Class | Title | When | Client action |
 | --- | --- | --- | --- | --- | --- |
-| `malformed_request` | 400 | RequestError | Malformed request | Body is not valid JSON, or a required header is not parseable | Bug report |
+| `malformed_request` | 400 | RequestError | Malformed request | Body is not valid JSON, a required header is not parseable, or `Host` is not a trusted host (S-15) | Bug report |
 | `idempotency_key_required` | 400 | RequestError | Idempotency-Key header required | `POST /reservations` without the header | Bug report |
 | `unauthenticated` | 401 | Unauthenticated | Authentication required | Missing, expired or invalid session token, a token without a verified `email` claim, or a `sub` that is empty or longer than 255 characters | Refresh the session, then retry once |
 | `invalid_signature` | 401 | InvalidSignature | Invalid signature | Webhook HMAC mismatch or stale timestamp (S-03) | Gateway only |
@@ -122,13 +128,13 @@ in the frontend.
 | `method_not_allowed` | 405 | RequestError | Method not allowed | Route exists, method does not | Bug report |
 | `payload_too_large` | 413 | RequestError | Request body too large | Body over 64 KB (uploads go to S3, never through the API) | Bug report |
 | `unsupported_media_type` | 415 | RequestError | Unsupported media type | Body sent with a `Content-Type` other than `application/json` | Bug report |
-| `validation_error` | 422 | RequestError | Invalid request | Pydantic validation; `errors` lists fields | Highlight fields |
+| `validation_error` | 422 | RequestError | Invalid request | Pydantic validation, or a bound the service checks (event dates, more than 10 ticket types or 20 door staff per event); `errors` lists fields | Highlight fields |
 | `stock_unavailable` | 409 | Conflict | Not enough tickets available | Capacity check failed (F1) | Refresh availability |
 | `reservation_already_active` | 409 | Conflict | Active reservation exists | Buyer already holds a `HELD` reservation for the event | Go to checkout |
 | `reservation_not_held` | 409 | Conflict | Reservation is no longer active | Checkout or cancel on `CONFIRMED`, `EXPIRED` or `CANCELLED` | Reload reservation |
 | `reservation_expired` | 409 | Conflict | Reservation expired | Still `HELD` but `now >= expires_at` (before the expiry task runs) | Show expired state |
 | `event_not_on_sale` | 409 | Conflict | Event is not on sale | Not published, before `on_sale_at`, or already started | Show message |
-| `event_not_editable` | 409 | Conflict | Event cannot be changed in its current state | Ticket types after publishing; `starts_at` or `on_sale_at` after publishing; any change on `CANCELLED` | Show message |
+| `event_not_editable` | 409 | Conflict | Event cannot be changed in its current state | Ticket types created or deleted outside `DRAFT`; `starts_at` or `on_sale_at` after publishing; any change on `CANCELLED` | Show message |
 | `ticket_not_ready` | 409 | Conflict | Ticket is still being generated | Download while `PENDING_PDF` | Keep polling |
 | `payment_not_pending` | 409 | Conflict | Payment already processed | Fake gateway decision on a non-`PENDING` payment | Reload |
 | `ticket_limit_exceeded` | 422 | RuleViolation | Ticket limit exceeded | More than 6 per identity and event, counting `HELD` and `CONFIRMED` reservations | Reduce quantity |
@@ -194,7 +200,7 @@ X-Request-ID: 019a4b7e-6c1d-7f3a-9b2e-5d8c4a1f0e77
 - Extensions: `retry_after_s` with 429 and 503 (also in the `Retry-After` header); `scanned_at` and
   `result` in `/checkin` failures; `cutoff_at` (ISO 8601 UTC) with `identity_verified_too_late`
   (iteration 2).
-- Headers: `Cache-Control: no-store` on every error; `WWW-Authenticate: Bearer` on 401 without a
+- Headers: `Cache-Control: no-store` on every error; `Allow` on 405; `WWW-Authenticate: Bearer` on 401 without a
   token and `WWW-Authenticate: Bearer error="invalid_token"` on 401 with a rejected token
   (RFC 6750); `Retry-After` on 429 and 503.
 - `500` and `503` bodies carry only `type`, `title`, `status`, `code` and `request_id`, plus the
@@ -216,6 +222,10 @@ X-Request-ID: 019a4b7e-6c1d-7f3a-9b2e-5d8c4a1f0e77
 | Any other `Exception` | `internal_error` | `error.unhandled` at ERROR with stack trace (redacted) |
 
 The handler never raises. If rendering the problem fails, it returns a minimal static 500 body.
+Exceptions raised in a middleware never reach FastAPI's handlers, so middlewares record and render
+through the same shared function (`error_response`). `BodyGuardMiddleware` answers 413 and 415
+before routing. An `HTTPException` with any status not listed above is a bug and becomes
+`internal_error`.
 Each handled error produces exactly one log line at WARNING or above, plus the access line.
 
 Ownership failures answer 404, but the service still knows the object exists, so it records
@@ -270,7 +280,7 @@ reaches `dead_letter` (`05-async.md`); a scenario-style integration test asserts
 ## Tests
 
 - `tests/unit/test_errors_registry.py`: every concrete `TicketLabError` subclass has a unique
-  `code`, a status from its family, a `title`, a `log_event` from the catalogue in `14-logging.md`,
+  `code` (only `internal_error` is shared, by the classes that all render as it), a status from its family, a `title`, a `log_event` from the catalogue in `14-logging.md`,
   a valid `log_level`, and appears in this file's catalogue (doc drift check).
 - `tests/api/test_problem_details.py` (the `tests/api/` folder is in the layout of `02-architecture.md`): for each code, status, `Content-Type`, `Cache-Control`,
   `X-Request-ID` and body keys; 500 bodies contain only the five allowed keys; a forced exception

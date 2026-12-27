@@ -49,12 +49,16 @@ Every authenticated request, local or AWS, follows the same steps; only the toke
 4. Resolution: `SELECT id FROM users WHERE auth_issuer = :iss AND auth_subject = :sub`. Found → that
    `users.id` is the caller for the rest of the request, and `actor_id` is bound to it in the logs.
 5. Provisioning when not found: normalise the email (trim, lower-case, NFC), compute `identity_hash`
-   from the S-22 canonical form and `INSERT ... ON CONFLICT (auth_issuer, auth_subject) DO NOTHING`,
-   then select again (two concurrent first requests end with one row). Pending `event_staff` rows for
-   that email get their `staff_id`, and the matching `door_access` items are written (F6). Audit
-   `user.provisioned`.
-6. Email or identity already linked to another (`iss`, `sub`): the insert violates `users.email` or
-   `uq_users_issuer_identity` (for example a Cognito user deleted and created again, or
+   from the S-22 canonical form and `INSERT ... ON CONFLICT DO NOTHING RETURNING id`, without a
+   conflict target, so a clash on any of the three unique constraints of `users` inserts nothing and
+   never aborts the transaction. A row returned: the caller is new. No row: select again by
+   (`auth_issuer`, `auth_subject`); found means a concurrent first request of the same caller won
+   (both end with one row), not found means step 6. For a new caller, pending `event_staff` rows for
+   that email get their `staff_id`, and the matching `door_access` items are written (F6; from
+   Day 5, until then `synced_at` stays null). Audit `user.provisioned`, only when the insert returned
+   a row.
+6. Email or identity already linked to another (`iss`, `sub`): the insert returned nothing
+   because of `uq_users_email` or `uq_users_issuer_identity`, and the select finds no row either (for example a Cognito user deleted and created again, or
    `a.na+2@gmail.com` after `ana@gmail.com`). Never link accounts by email: answer 403
    `identity_conflict`, audit `user.identity_conflict`; an administrator resolves it by hand (S-28,
    S-22). This is the final barrier against duplicate identities; Cognito's `pre_signup` is the early

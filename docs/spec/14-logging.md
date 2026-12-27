@@ -92,10 +92,10 @@ fail the test suite (see Implementation).
 | `actor_type` | audit | `buyer`, `organizer`, `door_staff`, `admin`, `system`, `gateway`, `anonymous` |
 | `actor_id` | audit, when authenticated | `users.id` (UUIDv7) resolved from the token (F0 in `04-flows.md`); never the email and never the token's `sub` |
 | `subject_hash` | identity events, and `checkin` denials without a `door_access` item | `HMAC-SHA256(identity_pepper, "sub:" + iss + " " + sub)`, first 16 hex characters; lets an investigator match a line to `users.auth_issuer`/`auth_subject` without logging them |
-| `action`, `resource_type`, `resource_id`, `outcome`, `reason` | audit | What was attempted, on what, the result and a reason code from a fixed enum (never free text) |
+| `action`, `resource_type`, `resource_id`, `outcome`, `reason` | audit | What was attempted (`Operation` enum, for example `event.update`; never an event name), on what, the result and a reason code from a fixed enum (never free text) |
 | `security_event` | security events | OWASP Logging Vocabulary name, for example `authz_fail` |
-| `ip_hash` | audit and access | `HMAC-SHA256(identity_pepper, "ip:" + client_ip)`, first 16 hex characters; the IP comes from `CloudFront-Viewer-Address`. Added on Day 2 together with the `identity_pepper` setting; the Day 1C access line has no IP field at all |
-| `http_method`, `route`, `status`, `duration_ms`, `response_bytes`, `user_agent` | access | `route` is the full route template, router prefixes included (`/api/v1/reservations/{id}`), never the raw path or query string, and `<unmatched>` when no route matched; `user_agent` truncated to 200 characters |
+| `ip_hash` | audit and access | `HMAC-SHA256(identity_pepper, "ip:" + client_network)`, first 16 hex characters; `client_network` is defined in "Client network" below and the IP comes from `CloudFront-Viewer-Address`. In `local` the IP is the socket peer. Absent when the address is missing or not trustworthy, such as on `origin.rejected` lines |
+| `http_method`, `route`, `status`, `duration_ms`, `response_bytes`, `user_agent` | access | `route` is the full route template, router prefixes included (`/api/v1/reservations/{id}`), never the raw path or query string, and `<unmatched>` when no route matched; `status` is 499 when the client disconnected before any response started (never sent to anyone); `user_agent` truncated to 200 characters |
 | `error_code`, `exc_type`, `exc_info` | errors | Problem `code` from `15-errors.md`; exception class name; stack trace only at ERROR and above |
 | `task_name`, `task_id`, `queue`, `attempt`, `max_retries`, `countdown_s` | workers | Celery metadata |
 | `dependency` | dependency events | `postgres`, `redis`, `rabbitmq`, `opensearch`, `dynamodb`, `s3`, `secrets_manager`, `eventbridge` |
@@ -114,6 +114,22 @@ Example audit line (one line in the real output):
  "outcome": "failure", "reason": "amount_mismatch",
  "task_name": "process_payment", "task_id": "c1f0...", "attempt": 1}
 ```
+
+### Client network
+
+The string hashed into `ip_hash`, identical in the backend (`client_network()` in
+`app/domain/identity.py`) and in every Lambda, so the same client has the same hash everywhere:
+
+| Client address | `client_network` | Example |
+| --- | --- | --- |
+| IPv4 | The dotted address, no prefix length | `203.0.113.9` |
+| IPv4-mapped IPv6 (`::ffff:0:0/96`) | The embedded IPv4 address, as above | `::ffff:203.0.113.9` → `203.0.113.9` |
+| Any other IPv6 | Its /64 network: host bits zero, zone id dropped, RFC 5952 text (lower case, compressed), then `/64` | `2001:0DB8:1:2:a:b:c:d` → `2001:db8:1:2::/64` |
+
+The HMAC input is the UTF-8 text `ip:` followed by that string. In Python it is
+`str(ipaddress.IPv6Network((int(address), 64), strict=False))`. Test vectors with the key
+`unit-test-pepper-0123456789abcdef`: `203.0.113.9` → `43c157dd5662b187` and `2001:db8:1:2::/64` →
+`d92a06ef412e4b39`. Two addresses of one /64 cannot be told apart in the logs (accepted 2026-12-27).
 
 ## Data classification for logs (ASVS 16.2.5, CWE-532, GDPR Art. 5(1)(c))
 
@@ -160,7 +176,8 @@ Additional rules:
    `structlog.contextvars.bind_contextvars`, and sets `X-Request-ID` on every response, including
    errors and unknown routes. An incoming `X-Request-ID` is never trusted as `request_id`; an
    incoming `X-Apigw-Request-Id` matching `^[A-Za-z0-9=-]{1,64}$` is logged as `edge_request_id`.
-2. The dependency chain (request id → origin → rate limit → authentication → role → ownership)
+2. `ClientAddressMiddleware` binds `ip_hash` after the origin check. The authentication step of the
+   dependency chain (`06-api.md`)
    binds `actor_id` (`users.id`) and `actor_type` once the caller is resolved or provisioned (F0).
    The `checkin` Lambda binds `actor_id` from the `staff_id` of the `door_access` item.
 3. Celery: a `before_task_publish` handler copies `correlation_id` into the message headers (never
@@ -201,7 +218,8 @@ WARNING keeps its meaning.
 | `user.email_mismatch` | WARNING | failure | Known (`iss`, `sub`) whose token email differs from the stored one; the stored email and `identity_hash` are kept (S-28) |
 | `token.claims_added` | INFO | success | `pre_token` added `email` and `email_verified` to an access token; `trigger_source`, never the email |
 | `token.claims_missing` | WARNING | failure | `pre_token` found no verified email; the token is not issued (fail closed) |
-| `event.created`, `event.updated`, `ticket_type.created` | INFO | success | CU-02 |
+| `event.created`, `event.updated`, `ticket_type.created`, `ticket_type.deleted` | INFO | success | CU-02 |
+| `event.change_rejected` | INFO | failure | An edit, or a ticket type created or deleted, that the event's status does not allow (`event_not_editable`); `reason` `schedule_locked`, `ticket_types_locked` or `event_cancelled` |
 | `event.published` | INFO | success | CU-04 |
 | `event.publish_rejected` | INFO | failure | Not `DRAFT`, no ticket types or past `starts_at`; `reason` |
 | `poster.upload_requested` | INFO | success | Presigned POST issued (never the policy) |
@@ -245,13 +263,13 @@ WARNING keeps its meaning.
 | Event | Level | Outcome | When |
 | --- | --- | --- | --- |
 | `auth.token_rejected` | INFO when `reason` is `missing` or `expired`; WARNING for `signature`, `algorithm`, `claims`, `token_use`, `email_claim`, `subject_format` | failure | `TokenVerifier` refused a token (ASVS 16.3.1). Login itself is Cognito's and is not logged by the API |
-| `authz.denied` (sec `authz_fail`) | WARNING | failure | Role missing, or the object exists and belongs to someone else (the client still gets 404); `checkin` without `door_access` (ASVS 16.3.2) |
-| `origin.rejected` | WARNING | failure | Missing or wrong `X-Origin-Verify` (S-01) |
+| `authz.denied` (sec `authz_fail`) | WARNING | failure | `reason` `role_missing`; `not_owner` when the object exists and belongs to someone else (the client still gets 404); `client_address_missing` when a request in `aws` has no usable `CloudFront-Viewer-Address`; `checkin` without `door_access` (ASVS 16.3.2) |
+| `origin.rejected` | WARNING | failure | `reason` `missing` or `mismatch`: `X-Origin-Verify` absent, wrong or repeated (S-01) |
 | `webhook.signature_invalid` | WARNING | failure | `reason` `stale` or `mismatch`; field `webhook` (`payments`, or `identity` from iteration 2); the client sees only `invalid_signature` (S-03, S-29) |
 | `rate_limit.exceeded` (sec `excess_rate_limit_exceeded`) | WARNING | failure | GCRA bucket full; field `bucket` = `identity` or `ip` (S-05) |
 | `abandonment.blocked` | WARNING | failure | S-23 penalty active |
 | `idempotency.key_reused` | WARNING | failure | Same key, different request (`15-errors.md`) |
-| `input.validation_failed` (sec `input_validation_fail`) | INFO | failure | 422; field names only, never values |
+| `input.validation_failed` (sec `input_validation_fail`) | INFO | failure | 422; field names only, never values; a key the client made up is logged as `<extra>` |
 | `admission.rejected`, `risk.scored`, `human_verification.failed` | WARNING (`risk.scored` INFO below threshold) | failure / success | Iteration 2 (S-21, S-24, S-25); signals as hashes; `admission.rejected` reasons include `identity_unverified`, `identity_verified_too_late` (S-29), `token_used`, `token_expired` and `token_superseded` |
 
 ### Workers and events
@@ -315,7 +333,7 @@ WARNING keeps its meaning.
   (`eyJ...`), `Bearer ` values, emails, `X-Amz-Signature`/`X-Amz-Credential`/`X-Amz-Security-Token`
   query parameters, `sha256=<hex>` signatures, passwords inside connection URLs
   (`scheme://user:password@host`), the exact values of the process's own secrets (the database,
-  Redis and RabbitMQ passwords from settings, and from Day 9 the current `X-Origin-Verify` values,
+  Redis and RabbitMQ passwords, `identity_pepper`, `jwt_dev_secret` and the `X-Origin-Verify` values,
   each also in its percent-encoded and `repr()` forms), presigned-POST form fields
   (`x-amz-signature`, `x-amz-credential`) and,
   from iteration 2, DNI-shaped numbers (7 or 8 digits, with
@@ -323,8 +341,10 @@ WARNING keeps its meaning.
   catch other 7–8 digit numbers inside strings; that over-redaction is accepted, because amounts
   and counts are logged as numbers, not strings. `log_vectors.json` gains DNI vectors.
 - Audit goes through the `AuditTrail` port (`app/ports/audit.py`) with one method,
-  `record(event: AuditEvent) -> None`. `AuditEvent` and the `AuditAction`, `ActorType`, `Outcome`
-  enums live in `app/domain/audit.py`. `StructlogAuditTrail` writes to `ticketlab.audit`;
+  `record(event: AuditEvent) -> None`. `AuditEvent` and its enums live in `app/domain/audit.py`:
+  `AuditAction` is the event name (`event` key), `Operation` is what was attempted (`action` key),
+  plus `ActorType`, `ResourceType` and `Outcome`. An actor that is neither given nor bound to the
+  request context is `anonymous`. `StructlogAuditTrail` writes to `ticketlab.audit`;
   `InMemoryAuditTrail` in `tests/fakes/` lets tests assert audit events. Services receive the port
   by injection, like any other port.
 - Diagnostic logging: modules use `log = structlog.get_logger(__name__)` at module level. This is
@@ -335,7 +355,9 @@ WARNING keeps its meaning.
   which answers the 500 with `request_id` only), Celery `worker_process_init` (the process then
   exits with 78), Celery `task_failure` (with the first real task, Day 3) and the Lambda wrapper.
   A handled `TicketLabError` is logged once by `log_handled_error`, from its class attributes
-  (`log_event`, `log_level`, `code`, `log_context`) and without a stack trace.
+  (`log_event`, `log_level`, `code`, `log_context`) and without a stack trace, except the classes
+  that mean a bug (`log_stack`). In the API, an error whose `log_event` is an `AuditAction` is
+  recorded through `AuditTrail` instead, never both.
 - Logging must never break a request: a failing processor falls back to a minimal line
   (`timestamp`, `level`, `event`, `request_id`) and never raises into application code. Only
   `log_strict=True` (tests) lets the failure surface.
@@ -446,6 +468,8 @@ Logging is tested like any other behaviour. Tests live in `backend/tests/logging
 | `test_allowed_keys.py` | An unknown key raises with `log_strict=True` and is dropped with `log_strict=False` |
 | `test_event_names.py` | AST scan of `app/`: the first argument of every logger call is a `LogEvent` or `AuditAction` member; no f-strings or `%` formatting in logger calls |
 | `test_access_log.py` | One `http.request.completed` per request with the route template (`<unmatched>` for unknown paths), no query string, `X-Request-ID` generated and never taken from the client, `edge_request_id` only when well formed, health checks excluded by route (`/api/v1/health-x/...` is still logged), full template through nested routers, no context leak between requests |
+| `test_sql_parameters.py` | A database error logged with its stack trace never shows the bound values (`hide_parameters=True` on both engines) nor PostgreSQL's `DETAIL` text, which quotes the row (`Redact`) |
+| `test_ip_hash.py` | `ip_hash` from the socket peer locally (never `X-Forwarded-For`) and from `CloudFront-Viewer-Address` in `aws` (IPv4, IPv6 with and without brackets as its /64, IPv4-mapped); no `ip_hash` when the origin check failed |
 | `test_log_injection.py` | A `User-Agent` with CR, LF, NUL, NEL and ANSI escapes produces one line with the characters escaped, for both renderers; `U+2028`/`U+2029` are escaped; long values and stack traces are capped |
 | `test_correlation.py` | A reservation request's `request_id` appears as `correlation_id` in the `expire_reservation` task log and in the outbox row (Day 3, with the first real task and the outbox) |
 | `test_levels.py` | A 404 logs no WARNING or ERROR; a forced exception logs exactly one `error.unhandled` at ERROR and answers the 500 with `request_id` only; a handled `DependencyUnavailable` logs once without a stack trace; a failing processor falls back to the minimal line |
