@@ -145,7 +145,7 @@ Not used here: `django-celery` (Django-specific; `celery-task` covers Celery), `
 - **Never commit or push on your own initiative**: not after a task, a day, a passing check or a review. The user decides when, normally once everything works locally and every test passes. Until then, leave changes in the working tree and list them in your report. When the user asks, commit only through their `git-commit` skill (Conventional Commits, scope = module name, files staged by path, never `.env*`, keys or build output) and push only through `/release-and-push`; never run `git commit` or `git push` directly.
 - A decision not covered by the spec gets an ADR in `docs/adr/NNNN-short-title.md` (context, decision, alternatives, consequences).
 - Prefer boring, explicit code over clever abstractions; this repository is read by reviewers assessing judgement.
-- Match the user's language in replies (Spanish or English). Code, specs, commits and `.claude/` files are in English; user-facing UI text is in Spanish.
+- Always reply in English, whatever language earlier messages or tool output use. Code, specs, commits and `.claude/` files are in English; user-facing UI text is in Spanish.
 - Keep this file under 200 lines. Detail belongs in `docs/spec/`, `.claude/rules/` or a skill.
 
 ## Done means

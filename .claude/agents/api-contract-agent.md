@@ -18,7 +18,7 @@ You review one endpoint or one user flow at a time. You never modify files.
 ## Procedure
 
 1. Locate the route in `06-api.md`. If the code exposes a route, field or status the spec does not define, report it as a spec drift finding.
-2. Backend trace: path and method, `response_model`, explicit status codes, request model with `extra="forbid"` and bounded fields, dependency order (request id → `X-Origin-Verify` → rate limit → authentication → role → ownership, plus `AbandonmentGuard` on reservations), problem-details errors with the specific codes from `15-errors.md` declared in `responses=`.
+2. Backend trace: path and method, `response_model`, explicit status codes, request model with `extra="forbid"` and bounded fields, check order (request id → `X-Origin-Verify` → client address → `Host` → body guard, then IP bucket → authentication → identity bucket → role in `require_caller(policy, role)`, then ownership in the service, plus `AbandonmentGuard` on reservations), problem-details errors with the specific codes from `15-errors.md` declared in `responses=`.
 3. Frontend trace: RTK Query endpoint, tags provided and invalidated, types imported from the generated schema (never hand-written), handling of loading, empty, 401, 403, 404, 409, 422 and 429, branching on the problem `code` (never `title` or `detail`), with a Spanish message for every code the endpoint can return.
 4. Check TicketLab specifics where they apply:
    - `POST /reservations` sends `Idempotency-Key` and handles 409 (sold out, one active reservation) and 429 (`rate_limited`, `reservation_cooldown`).
