@@ -9,12 +9,14 @@ aliases. Without Docker every test here is skipped with an explicit reason.
 """
 
 import asyncio
+import ipaddress
 import json
 import os
 import secrets
 import subprocess
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -24,6 +26,7 @@ from pathlib import Path
 os.environ.setdefault("TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE", "/var/run/docker.sock")
 
 import pytest
+from httpx import AsyncClient
 from kombu import Connection
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
@@ -31,10 +34,16 @@ from testcontainers.core.container import DockerContainer
 from testcontainers.core.network import Network
 from testcontainers.core.wait_strategies import LogMessageWaitStrategy
 
+from app.adapters.local.dev_tokens import DevTokenIssuer
 from app.infrastructure.broker import broker_url
+from app.infrastructure.container import build_infrastructure
 from app.infrastructure.db.engine import database_url
 from app.infrastructure.settings import Settings
-from tests.factories import make_settings
+from app.main import create_app
+from tests.conftest import running_client
+from tests.factories import TEST_JWT_DEV_SECRET, make_settings
+from tests.fakes.audit import InMemoryAuditTrail
+from tests.integration.alembic_cli import run_alembic
 
 REPO_DIR = Path(__file__).resolve().parents[3]
 COMPOSE_FILE = REPO_DIR / "infra" / "compose.local.yml"
@@ -106,6 +115,7 @@ class Stack:
             "TICKETLAB_REDIS_PASSWORD": self.passwords["redis_password"],
             "TICKETLAB_RABBITMQ_HOST": "rabbitmq",
             "TICKETLAB_RABBITMQ_PASSWORD": self.passwords["rabbitmq_password"],
+            "TICKETLAB_IDENTITY_PEPPER": self.settings.identity_pepper.get_secret_value(),
         }
 
 
@@ -216,3 +226,45 @@ def stack() -> Iterator[Stack]:
                 postgres=postgres,
                 rabbitmq=rabbitmq,
             )
+
+
+@dataclass(frozen=True)
+class Api:
+    """The real app over the migrated stack, with the audit trail replaced by the fake."""
+
+    client: AsyncClient
+    audit: InMemoryAuditTrail
+    settings: Settings
+    issuer: DevTokenIssuer
+
+    def auth(self, email: str, *groups: str) -> dict[str, str]:
+        return {"Authorization": f"Bearer {self.issuer.issue(email, groups)}"}
+
+
+def random_peer() -> tuple[str, int]:
+    """A socket peer in a /64 of its own for each test, so tests never share an IP bucket."""
+    network = (0xFD00 << 48) | secrets.randbits(48)
+    return str(ipaddress.IPv6Address((network << 64) | 1)), 50000
+
+
+@asynccontextmanager
+async def running_api(settings: Settings, peer: tuple[str, int]) -> AsyncIterator[Api]:
+    infrastructure = build_infrastructure(settings)
+    audit = infrastructure.audit_trail = InMemoryAuditTrail()
+    app = create_app(settings, infrastructure=infrastructure)
+    async with running_client(app, peer=peer) as client:
+        yield Api(client, audit, settings, DevTokenIssuer(TEST_JWT_DEV_SECRET))
+
+
+@pytest.fixture
+async def api(migrated_stack: Stack) -> AsyncIterator[Api]:
+    async with running_api(migrated_stack.settings, random_peer()) as running:
+        yield running
+
+
+@pytest.fixture(scope="session")
+def migrated_stack(stack: Stack) -> Stack:
+    """The stack with every migration applied."""
+    result = run_alembic(stack.settings, "upgrade", "head")
+    assert result.returncode == 0, result.stderr[-2000:]
+    return stack

@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from app.infrastructure.settings import Runtime
 from app.main import create_app
 from tests.conftest import ClientFactory
 from tests.factories import make_settings
@@ -13,7 +14,18 @@ DOC_PATHS = ["/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json"]
 
 # Every route the aws app may expose. Grows with each endpoint in 06-api.md; dev-only routes
 # (/auth/dev-token, /dev/checkin) must never appear here.
-AWS_ROUTES = {("/api/v1/health", "get"), ("/api/v1/health/ready", "get")}
+AWS_ROUTES = {
+    ("/api/v1/health", "get"),
+    ("/api/v1/health/ready", "get"),
+    ("/api/v1/me", "get"),
+    ("/api/v1/events", "post"),
+    ("/api/v1/events/{event_id}", "patch"),
+    ("/api/v1/events/{event_id}/ticket-types", "post"),
+    ("/api/v1/events/{event_id}/ticket-types/{ticket_type_id}", "delete"),
+    ("/api/v1/organizer/events", "get"),
+    ("/api/v1/organizer/events/{event_id}", "get"),
+}
+DEV_ROUTES = {("/api/v1/auth/dev-token", "post")}
 
 APP_DIR = Path(__file__).resolve().parents[2] / "app"
 
@@ -43,18 +55,24 @@ async def test_s15_docs_served_in_local(client_for: ClientFactory, path: str) ->
     assert response.status_code == 200
 
 
+def _routes(runtime: Runtime) -> set[tuple[str, str]]:
+    return {
+        (path, method)
+        for path, operations in create_app(make_settings(runtime)).openapi()["paths"].items()
+        for method in operations
+    }
+
+
+def test_s15_dev_routes_exist_only_in_local() -> None:
+    assert _routes("local") == AWS_ROUTES | DEV_ROUTES
+
+
 def test_s15_aws_route_table_is_the_allow_list() -> None:
     # app.openapi() is the public view of the effective routes (FastAPI 0.162 keeps included
     # routers as private lazy objects in app.routes). It builds even with openapi_url=None and
     # lists every route with include_in_schema=True, which every TicketLab route must keep
     # because the frontend types are generated from this document (07-frontend.md).
-    app = create_app(make_settings("aws"))
-    exposed = {
-        (path, method)
-        for path, operations in app.openapi()["paths"].items()
-        for method in operations
-    }
-    assert exposed == AWS_ROUTES
+    assert _routes("aws") == AWS_ROUTES
 
 
 def test_s15_no_route_can_hide_from_the_allow_list() -> None:

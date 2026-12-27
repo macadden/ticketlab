@@ -5,6 +5,7 @@ See docs/spec/15-errors.md, "Response format".
 
 from fastapi import FastAPI
 
+from app.adapters.structlog_audit_trail import StructlogAuditTrail
 from app.api.errors import problem_response, register_error_handlers
 from app.infrastructure.errors import ConfigurationError, DependencyUnavailable
 from tests.conftest import running_client
@@ -12,7 +13,7 @@ from tests.conftest import running_client
 
 async def test_dependency_unavailable_is_a_503_problem_with_retry_after() -> None:
     app = FastAPI()
-    register_error_handlers(app)
+    register_error_handlers(app, StructlogAuditTrail())
 
     @app.get("/boom")
     async def boom() -> None:

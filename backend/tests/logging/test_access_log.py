@@ -1,6 +1,7 @@
 """Access log and correlation (docs/spec/14-logging.md, "Correlation" 1 and "Line schema"; S-26)."""
 
 import uuid
+from collections.abc import MutableMapping
 from typing import Any
 
 import pytest
@@ -143,3 +144,23 @@ async def test_paths_that_only_start_like_health_are_logged(json_lines: JsonLine
         await client.get("/api/v1/health/ready/extra")
     routes = [line["route"] for line in _access(json_lines())]
     assert routes == ["<unmatched>", "<unmatched>"]
+
+
+async def test_a_client_that_leaves_is_not_a_500(json_lines: JsonLineReader) -> None:
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.disconnect"}
+
+    async def send(_message: MutableMapping[str, Any]) -> None:
+        raise AssertionError("nobody is listening")
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/api/v1/events",
+        "headers": [(b"host", b"localhost")],
+        "client": ("127.0.0.1", 1),
+        "query_string": b"",
+    }
+    await _app()(scope, receive, send)
+    [line] = _access(json_lines())
+    assert line["status"] == 499

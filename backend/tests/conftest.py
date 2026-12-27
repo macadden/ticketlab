@@ -1,4 +1,4 @@
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 
 import pytest
@@ -7,17 +7,24 @@ from httpx import ASGITransport, AsyncClient
 
 from app.infrastructure.settings import Runtime
 from app.main import create_app
-from tests.factories import make_settings
+from tests.factories import TEST_ORIGIN_SECRET, make_settings
 
-type ClientFactory = Callable[[Runtime], AbstractAsyncContextManager[AsyncClient]]
+type ClientFactory = Callable[..., AbstractAsyncContextManager[AsyncClient]]
 
 
 @asynccontextmanager
-async def running_client(app: FastAPI) -> AsyncIterator[AsyncClient]:
-    """Run the app's lifespan and yield an HTTP client bound to it."""
+async def running_client(
+    app: FastAPI,
+    *,
+    headers: Mapping[str, str] | None = None,
+    peer: tuple[str, int] = ("127.0.0.1", 50000),
+) -> AsyncIterator[AsyncClient]:
+    """Run the app's lifespan and yield an HTTP client bound to it, seen as socket peer `peer`."""
     async with app.router.lifespan_context(app):
-        transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url="http://localhost") as client:
+        transport = ASGITransport(app=app, client=peer)
+        async with AsyncClient(
+            transport=transport, base_url="http://localhost", headers=headers
+        ) as client:
             yield client
 
 
@@ -25,7 +32,11 @@ async def running_client(app: FastAPI) -> AsyncIterator[AsyncClient]:
 def client_for() -> ClientFactory:
     """Build a fresh app for the given runtime and yield a client (no real dependencies)."""
 
-    def _client(runtime: Runtime) -> AbstractAsyncContextManager[AsyncClient]:
-        return running_client(create_app(make_settings(runtime)))
+    def _client(
+        runtime: Runtime, peer: tuple[str, int] = ("127.0.0.1", 50000)
+    ) -> AbstractAsyncContextManager[AsyncClient]:
+        # In aws every request crosses CloudFront, which adds the origin secret (S-01).
+        headers = {"X-Origin-Verify": TEST_ORIGIN_SECRET} if runtime == "aws" else None
+        return running_client(create_app(make_settings(runtime)), headers=headers, peer=peer)
 
     return _client

@@ -1,5 +1,5 @@
-"""Health probes (06-api.md). Exempt from X-Origin-Verify and rate limits (S-01) so the container
-healthcheck works; that exemption is wired with the dependency chain on Day 2."""
+"""Health probes (06-api.md), for the container healthcheck only. In aws OriginVerifyMiddleware lets
+the loopback peer in without X-Origin-Verify and answers 404 to anybody else (S-01)."""
 
 from fastapi import APIRouter, status
 

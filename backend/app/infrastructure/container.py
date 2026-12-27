@@ -16,14 +16,18 @@ from dataclasses import dataclass
 from typing import assert_never
 
 from redis.asyncio import Redis
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from app.adapters.structlog_audit_trail import StructlogAuditTrail
 from app.infrastructure.broker import broker_url
 from app.infrastructure.db.engine import create_app_engine
 from app.infrastructure.errors import ConfigurationError, DependencyUnavailable
+from app.infrastructure.rate_limit import RateLimiter
 from app.infrastructure.readiness import check_dependencies
 from app.infrastructure.redis_client import create_redis
 from app.infrastructure.settings import Settings
+from app.ports.audit import AuditTrail
+from app.ports.tokens import TokenVerifier
 
 # /health/ready is unauthenticated and exempt from rate limits (06-api.md): one probe at a time and
 # its outcome reused for this long, so the request rate never becomes the dependency-probe rate.
@@ -33,12 +37,16 @@ READINESS_CACHE_S = 5.0
 @dataclass(frozen=True, slots=True)
 class SharedResources:
     engine: AsyncEngine
+    sessions: async_sessionmaker[AsyncSession]
     redis: Redis
+    rate_limiter: RateLimiter
 
 
 class Infrastructure(ABC):
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        # The same adapter in both runtimes and no I/O to open, so it exists before start().
+        self.audit_trail: AuditTrail = StructlogAuditTrail()
         self._resources: SharedResources | None = None
         self._ready_lock = asyncio.Lock()
         self._ready_valid_until = 0.0
@@ -50,6 +58,21 @@ class Infrastructure(ABC):
         """Whether FastAPI serves /docs, /redoc and /openapi.json."""
 
     @property
+    @abstractmethod
+    def dev_routes_enabled(self) -> bool:
+        """Whether the dev-only routes (/auth/dev-token) are registered (S-15)."""
+
+    @property
+    @abstractmethod
+    def behind_edge(self) -> bool:
+        """Requests arrive through CloudFront: X-Origin-Verify is required (S-01) and the client IP
+        is CloudFront-Viewer-Address. Otherwise the client is the socket peer."""
+
+    @abstractmethod
+    def token_verifier(self) -> TokenVerifier:
+        """Verifier of session tokens for this runtime (S-14)."""
+
+    @property
     def resources(self) -> SharedResources:
         if self._resources is None:
             raise ConfigurationError(log_context={"reason": "infrastructure_not_started"})
@@ -57,9 +80,13 @@ class Infrastructure(ABC):
 
     async def start(self) -> None:
         if self._resources is None:
+            engine = create_app_engine(self.settings)
+            redis = create_redis(self.settings)
             self._resources = SharedResources(
-                engine=create_app_engine(self.settings),
-                redis=create_redis(self.settings),
+                engine=engine,
+                sessions=async_sessionmaker(engine, expire_on_commit=False),
+                redis=redis,
+                rate_limiter=RateLimiter(redis),
             )
 
     async def aclose(self) -> None:
