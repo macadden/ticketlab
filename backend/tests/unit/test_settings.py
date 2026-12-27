@@ -1,8 +1,18 @@
+from typing import Any
+
 import pytest
 from pydantic import ValidationError
 
-from app.infrastructure.settings import Settings
-from tests.factories import TEST_PASSWORDS, make_settings
+from app.infrastructure.errors import ConfigurationError
+from app.infrastructure.logging.configure import known_secrets
+from app.infrastructure.settings import Runtime, Settings, load_settings, require_api_settings
+from tests.factories import (
+    TEST_JWT_DEV_SECRET,
+    TEST_ORIGIN_SECRET,
+    TEST_PASSWORDS,
+    make_settings,
+    set_required_env,
+)
 
 
 def test_aws_requires_verify_full_tls_to_the_database() -> None:
@@ -54,3 +64,74 @@ def test_migrator_password_is_optional_for_the_app() -> None:
 def test_weak_or_unsafe_secrets_fail_closed(value: str) -> None:
     with pytest.raises(ValidationError):
         make_settings("local", redis_password=value)
+
+
+@pytest.mark.parametrize("name", ["identity_pepper", "jwt_dev_secret"])
+def test_hmac_keys_need_32_characters(name: str) -> None:
+    # HS256 needs a 256-bit key (RFC 7518 section 3.2).
+    with pytest.raises(ValidationError, match=name):
+        make_settings("local", **{name: "x" * 31})
+    make_settings("local", **{name: "x" * 32})
+
+
+def test_s15_aws_refuses_the_dev_token_key() -> None:
+    with pytest.raises(ValidationError, match="jwt_dev_secret"):
+        make_settings("aws", jwt_dev_secret=TEST_JWT_DEV_SECRET)
+
+
+@pytest.mark.parametrize("host", ["*", "*.example.com", "a/b", "HOST", "host:8000", ""])
+def test_s15_trusted_hosts_are_exact_names(host: str) -> None:
+    with pytest.raises(ValidationError):
+        make_settings("local", trusted_hosts=("localhost", host))
+
+
+@pytest.mark.parametrize(
+    ("runtime", "overrides", "reason"),
+    [
+        ("local", {"jwt_dev_secret": None}, "jwt_dev_secret_missing"),
+        ("aws", {"origin_verify_secret": ()}, "origin_verify_secret_missing"),
+        ("aws", {"trusted_hosts": ("localhost", "api")}, "trusted_hosts_missing_api_gateway"),
+    ],
+)
+def test_the_api_refuses_to_start_without_its_settings(
+    runtime: Runtime, overrides: dict[str, Any], reason: str
+) -> None:
+    # Settings accept them, because the workers and Alembic run without these values.
+    settings = make_settings(runtime, **overrides)
+    with pytest.raises(ConfigurationError) as caught:
+        require_api_settings(settings)
+    assert caught.value.log_context == {"reason": reason}
+
+
+def test_the_api_settings_are_accepted() -> None:
+    require_api_settings(make_settings("local"))
+    require_api_settings(make_settings("aws"))
+
+
+def test_origin_secrets_are_read_as_a_json_list(monkeypatch: pytest.MonkeyPatch) -> None:
+    set_required_env(monkeypatch)
+    monkeypatch.setenv("TICKETLAB_RUNTIME", "local")
+    monkeypatch.setenv(
+        "TICKETLAB_ORIGIN_VERIFY_SECRET", '["current-origin-secret", "previous-origin-secret"]'
+    )
+    values = [s.get_secret_value() for s in load_settings().origin_verify_secret]
+    assert values == ["current-origin-secret", "previous-origin-secret"]
+
+
+def test_every_secret_is_known_to_the_log_redactor() -> None:
+    secrets = known_secrets(make_settings("aws", jwt_dev_secret=None))
+    assert {TEST_ORIGIN_SECRET, TEST_PASSWORDS["identity_pepper"]} <= set(secrets)
+    assert TEST_JWT_DEV_SECRET in known_secrets(make_settings("local"))
+
+
+@pytest.mark.parametrize("name", ["origin_verify_secret", "trusted_hosts"])
+def test_a_list_that_is_not_json_names_the_field_only(
+    monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    set_required_env(monkeypatch)
+    monkeypatch.setenv("TICKETLAB_RUNTIME", "local")
+    monkeypatch.setenv(f"TICKETLAB_{name.upper()}", "not-json-secret-value")
+    with pytest.raises(ConfigurationError) as caught:
+        load_settings()
+    assert caught.value.log_context == {"fields": name, "types": "json_invalid"}
+    assert caught.value.__cause__ is None and caught.value.__suppress_context__

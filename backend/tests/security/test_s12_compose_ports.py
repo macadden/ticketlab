@@ -41,3 +41,12 @@ def test_s11_app_containers_never_receive_the_migrator_password() -> None:
     services = _services()
     for name in ("api", "worker-default"):
         assert "TICKETLAB_DB_MIGRATOR_PASSWORD" not in services[name]["environment"], name
+
+
+def test_s14_only_the_api_receives_the_dev_token_key() -> None:
+    holders = {
+        name
+        for name, service in _services().items()
+        if "TICKETLAB_JWT_DEV_SECRET" in service.get("environment", {})
+    }
+    assert holders == {"api"}

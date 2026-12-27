@@ -22,6 +22,8 @@ x-backend-env: &backend-env
   TICKETLAB_REDIS_PASSWORD: ${TICKETLAB_REDIS_PASSWORD:?set TICKETLAB_REDIS_PASSWORD in infra/.env}
   TICKETLAB_RABBITMQ_HOST: rabbitmq
   TICKETLAB_RABBITMQ_PASSWORD: ${TICKETLAB_RABBITMQ_PASSWORD:?set TICKETLAB_RABBITMQ_PASSWORD in infra/.env}
+  # Keyed hashes of identities and IPs; the API and the workers need the same value (S-22, S-26).
+  TICKETLAB_IDENTITY_PEPPER: ${TICKETLAB_IDENTITY_PEPPER:?set TICKETLAB_IDENTITY_PEPPER in infra/.env}
   TICKETLAB_LAMBDA_HANDLERS_DIR: /lambdas
 
 x-backend-depends: &backend-depends
@@ -102,6 +104,8 @@ services:
     environment:
       <<: *backend-env
       TICKETLAB_SERVICE_NAME: api
+      # Signs dev tokens; only the API holds it, never the workers (S-14, S-15).
+      TICKETLAB_JWT_DEV_SECRET: ${TICKETLAB_JWT_DEV_SECRET:?set TICKETLAB_JWT_DEV_SECRET in infra/.env}
     volumes:
       - ../lambdas:/lambdas:ro
     ports:

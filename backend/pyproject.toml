@@ -6,10 +6,11 @@ requires-python = ">=3.14,<3.15"
 dependencies = [
     "alembic>=1.20.1",
     "asyncpg>=0.31",
-    "celery>=5.7.0",
+    "celery[redis]>=5.7.0",
     "fastapi>=0.162.0",
     "pydantic>=2.14.2",
     "pydantic-settings>=2.16.2",
+    "pyjwt>=2.15.1",
     "redis>=8.1.0",
     "sqlalchemy[asyncio]>=2.1.8",
     "structlog>=26.1.0",

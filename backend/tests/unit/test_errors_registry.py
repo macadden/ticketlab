@@ -1,27 +1,111 @@
-"""Every TicketLabError declares a catalogued event and a level (15-errors.md, 14-logging.md)."""
+"""The exception registry matches docs/spec/15-errors.md and the 14-logging.md events (S-27)."""
 
 import importlib
 import pkgutil
+import re
+from collections import Counter
+from pathlib import Path
+
+import pytest
 
 import app
+from app.api.error_codes import concrete_errors, error_codes
+from app.domain import errors as domain
+from app.domain.audit import AuditAction
 from app.domain.errors import TicketLabError
+from app.infrastructure import errors as infrastructure
 from app.infrastructure.logging import LogEvent
 
+SPEC = Path(__file__).resolve().parents[3] / "docs" / "spec" / "15-errors.md"
 
-def _all_subclasses(cls: type[TicketLabError]) -> set[type[TicketLabError]]:
-    found: set[type[TicketLabError]] = set()
-    for sub in cls.__subclasses__():
-        found |= {sub, *_all_subclasses(sub)}
-    return found
+# The only classes answered with the access line alone (15-errors.md, "Handler pipeline").
+WITHOUT_EVENT = {
+    domain.NotFound,
+    domain.MalformedRequest,
+    domain.IdempotencyKeyRequired,
+    domain.MethodNotAllowed,
+    domain.PayloadTooLarge,
+    domain.UnsupportedMediaType,
+}
+FAMILY_STATUSES: dict[type[TicketLabError], set[int]] = {
+    domain.DomainError: {404, 409, 422},
+    domain.Conflict: {409},
+    domain.RuleViolation: {422},
+    domain.AccessError: {401, 403, 429},
+    domain.RequestError: {400, 405, 413, 415, 422},
+    infrastructure.InfrastructureError: {500, 503},
+}
+FAMILY_LEVELS: dict[type[TicketLabError], set[str]] = {
+    # WARNING where the event catalogue says so (invalid_upload, idempotency_key_reused).
+    domain.DomainError: {"info", "warning"},
+    domain.AccessError: {"warning"},
+    domain.RequestError: {"info"},
+    infrastructure.InfrastructureError: {"error", "critical"},
+}
+# Catalogued codes whose class waits for its flow and its audit event (Day 4).
+PENDING_CODES = {"ticket_not_ready", "payment_not_pending"}
+
+ERRORS = concrete_errors()
+_ROW = re.compile(r"^\| `(\w+)`( \(iteration 2\))? \| (\d{3}) \| ([^|]+) \| ([^|]+) \|", re.M)
 
 
-def test_every_concrete_error_has_a_catalogued_event_and_a_level() -> None:
+def _catalogue() -> dict[str, tuple[int, str]]:
+    """MVP rows of the API table: code -> (status, title)."""
+    api = SPEC.read_text().split("### API (`/api/v1`)")[1].split("### Door check-in Lambda")[0]
+    return {
+        code: (int(status), title.strip())
+        for code, later, status, _cls, title in _ROW.findall(api)
+        if not later
+    }
+
+
+@pytest.mark.parametrize("cls", ERRORS, ids=lambda c: c.__name__)
+def test_event_and_level_are_catalogued(cls: type[TicketLabError]) -> None:
+    if cls.log_event is None:
+        assert cls in WITHOUT_EVENT
+    else:
+        assert cls.log_event in (*LogEvent, *AuditAction)
+        if cls.log_event in AuditAction:
+            assert cls.operation is not None
+    [levels] = [levels for base, levels in FAMILY_LEVELS.items() if issubclass(cls, base)]
+    assert cls.log_level in levels
+
+
+def test_only_the_pinned_classes_have_no_event() -> None:
+    assert {cls for cls in ERRORS if cls.log_event is None} == WITHOUT_EVENT
+
+
+@pytest.mark.parametrize("cls", ERRORS, ids=lambda c: c.__name__)
+def test_status_belongs_to_the_family(cls: type[TicketLabError]) -> None:
+    families = [statuses for base, statuses in FAMILY_STATUSES.items() if issubclass(cls, base)]
+    assert families
+    for statuses in families:
+        assert cls.http_status in statuses
+
+
+def test_codes_are_unique_except_internal_error() -> None:
+    repeated = {code for code, n in Counter(cls.code for cls in ERRORS).items() if n > 1}
+    assert repeated == {"internal_error"}
+
+
+def test_registry_and_catalogue_do_not_drift() -> None:
+    declared = {cls.code: (cls.http_status, cls.title) for cls in ERRORS}
+    catalogue = _catalogue()
+    assert len(catalogue) > 20, "the catalogue table was not parsed"
+    assert set(declared).isdisjoint(PENDING_CODES), "remove the implemented code from PENDING_CODES"
+    assert declared == {c: row for c, row in catalogue.items() if c not in PENDING_CODES}
+
+
+def test_every_error_class_lives_in_the_two_registry_modules() -> None:
+    # Problem.code's enum is built from them; a class declared elsewhere would be missing.
     for module in pkgutil.walk_packages(app.__path__, "app."):
-        if ".alembic" in module.name or module.name.endswith(".env"):
-            continue
-        importlib.import_module(module.name)
-    concrete = [cls for cls in _all_subclasses(TicketLabError) if "code" in vars(cls)]
-    assert concrete, "no concrete TicketLabError found"
-    for cls in concrete:
-        assert LogEvent(cls.log_event), cls
-        assert cls.log_level in {"info", "warning", "error", "critical"}, cls
+        if ".alembic" not in module.name:
+            importlib.import_module(module.name)
+    homes = {cls.__module__ for cls in concrete_errors()}
+    assert homes == {domain.__name__, infrastructure.__name__}
+    assert error_codes() == sorted({cls.code for cls in concrete_errors()})
+
+
+def test_api_never_marks_a_client_error_retryable() -> None:
+    retryable = {cls.__name__ for cls in ERRORS if cls.retryable}
+    assert retryable == {"DependencyUnavailable", "TransactionAborted"}

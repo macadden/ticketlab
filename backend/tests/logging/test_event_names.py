@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from app.domain.audit import AuditAction
 from app.infrastructure.logging import LogEvent
 
 pytestmark = pytest.mark.logging
@@ -89,11 +90,16 @@ def test_no_string_formatting_in_logger_calls() -> None:
 
 
 def test_every_event_is_in_the_spec_catalogue() -> None:
-    spec = SPEC.read_text()
-    catalogued = set(re.findall(r"^\| `([a-z_.]+)`", spec, flags=re.MULTILINE))
-    assert {event.value for event in LogEvent} <= catalogued
+    # The first cell of a row may name several events (and a `sec` name, which has no dot).
+    cells = re.findall(r"^\| (`[^|]+)\|", SPEC.read_text(), flags=re.MULTILINE)
+    catalogued = {name for cell in cells for name in re.findall(r"`([a-z_]+(?:\.[a-z_]+)+)`", cell)}
+    assert {event.value for event in (*LogEvent, *AuditAction)} <= catalogued
+
+
+def test_no_name_is_both_a_log_event_and_an_audit_action() -> None:
+    assert {e.value for e in LogEvent}.isdisjoint(a.value for a in AuditAction)
 
 
 def test_event_values_follow_the_naming_rule() -> None:
-    for event in LogEvent:
-        assert re.fullmatch(r"[a-z]+(\.[a-z_]+)+", event.value), event
+    for event in (*LogEvent, *AuditAction):
+        assert re.fullmatch(r"[a-z_]+(\.[a-z_]+)+", event.value), event

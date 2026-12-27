@@ -1,0 +1,107 @@
+"""Audit vocabulary (docs/spec/14-logging.md, "Event catalogue"; S-16).
+
+Pure Python. Two enums that must not be mixed up:
+- AuditAction is the *event name* of an audit line (the `event` key): what happened.
+- Operation is what the caller *attempted* (the `action` key): the same operation can end in
+  different events (`event.update` ends in `event.updated` or `event.change_rejected`).
+"""
+
+import uuid
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from enum import StrEnum
+from typing import Literal
+
+type AuditLevel = Literal["info", "warning"]
+
+
+class AuditAction(StrEnum):
+    """Event names of the audit stream; every member is a row of the 14-logging.md catalogue."""
+
+    # Business actions (MVP, backend)
+    USER_PROVISIONED = "user.provisioned"
+    USER_IDENTITY_CONFLICT = "user.identity_conflict"
+    USER_EMAIL_MISMATCH = "user.email_mismatch"
+    EVENT_CREATED = "event.created"
+    EVENT_UPDATED = "event.updated"
+    EVENT_CHANGE_REJECTED = "event.change_rejected"
+    TICKET_TYPE_CREATED = "ticket_type.created"
+    TICKET_TYPE_DELETED = "ticket_type.deleted"
+    EVENT_PUBLISHED = "event.published"
+    EVENT_PUBLISH_REJECTED = "event.publish_rejected"
+    POSTER_REJECTED = "poster.rejected"
+    RESERVATION_REJECTED = "reservation.rejected"
+    # Security failures
+    AUTH_TOKEN_REJECTED = "auth.token_rejected"
+    AUTHZ_DENIED = "authz.denied"
+    ORIGIN_REJECTED = "origin.rejected"
+    WEBHOOK_SIGNATURE_INVALID = "webhook.signature_invalid"
+    RATE_LIMIT_EXCEEDED = "rate_limit.exceeded"
+    ABANDONMENT_BLOCKED = "abandonment.blocked"
+    IDEMPOTENCY_KEY_REUSED = "idempotency.key_reused"
+    INPUT_VALIDATION_FAILED = "input.validation_failed"
+
+
+class Operation(StrEnum):
+    """What was attempted (the `action` key of the line schema); never an event name."""
+
+    USER_PROVISION = "user.provision"
+    EVENT_CREATE = "event.create"
+    EVENT_READ = "event.read"
+    EVENT_UPDATE = "event.update"
+    EVENT_PUBLISH = "event.publish"
+    TICKET_TYPE_CREATE = "ticket_type.create"
+    TICKET_TYPE_DELETE = "ticket_type.delete"
+    POSTER_CONFIRM = "poster.confirm"
+    RESERVATION_CREATE = "reservation.create"
+    REQUEST_AUTHENTICATE = "request.authenticate"
+    REQUEST_AUTHORIZE = "request.authorize"
+    REQUEST_VALIDATE = "request.validate"
+    REQUEST_RATE_LIMIT = "request.rate_limit"
+    ORIGIN_VERIFY = "origin.verify"
+    WEBHOOK_VERIFY = "webhook.verify"
+
+
+class Outcome(StrEnum):
+    SUCCESS = "success"
+    FAILURE = "failure"
+    ERROR = "error"
+
+
+class ActorType(StrEnum):
+    BUYER = "buyer"
+    ORGANIZER = "organizer"
+    DOOR_STAFF = "door_staff"
+    ADMIN = "admin"
+    SYSTEM = "system"
+    GATEWAY = "gateway"
+    ANONYMOUS = "anonymous"
+
+
+class ResourceType(StrEnum):
+    USER = "user"
+    EVENT = "event"
+    TICKET_TYPE = "ticket_type"
+    RESERVATION = "reservation"
+    PAYMENT = "payment"
+    TICKET = "ticket"
+
+
+@dataclass(frozen=True, slots=True)
+class AuditEvent:
+    """One audit line. Never holds personal data, tokens or user-written text (S-16, S-26).
+
+    actor_type and actor_id may be omitted inside a request: the authentication dependency binds
+    them to the logging context, and an unbound actor is `anonymous`.
+    """
+
+    event: AuditAction
+    operation: Operation
+    outcome: Outcome
+    level: AuditLevel = "info"
+    actor_type: ActorType | None = None
+    actor_id: uuid.UUID | None = None
+    resource_type: ResourceType | None = None
+    resource_id: uuid.UUID | None = None
+    reason: str | None = None  # a code from a fixed enum, never free text
+    fields: Mapping[str, str | int] = field(default_factory=dict)

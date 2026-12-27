@@ -2,11 +2,12 @@
 
 S-26: event names are constants (never built from data, CWE-117) and only the keys listed here reach
 a log line. A new event or key is added to 14-logging.md and here in the same change; the tests in
-tests/logging/ keep both in step. Audit events (AuditAction) arrive with the AuditTrail port
-(Day 2).
+tests/logging/ keep both in step. Audit event names are AuditAction (app/domain/audit.py).
 """
 
 from enum import StrEnum
+
+from app.domain.audit import AuditAction
 
 
 class LogEvent(StrEnum):
@@ -74,7 +75,7 @@ SCHEMA_KEYS: frozenset[str] = frozenset(
 )
 
 # Fields an event may carry on top of the schema keys (its "When" column in the catalogue).
-EVENT_FIELDS: dict[LogEvent, frozenset[str]] = {
+EVENT_FIELDS: dict[LogEvent | AuditAction, frozenset[str]] = {
     LogEvent.APP_STARTED: frozenset({"adapter_family"}),
     # ConfigurationError.log_context: field names and error types, never values (S-16).
     LogEvent.CONFIG_INVALID: frozenset({"fields", "types"}),
@@ -82,16 +83,27 @@ EVENT_FIELDS: dict[LogEvent, frozenset[str]] = {
     LogEvent.OUTBOX_PUBLISH_FAILED: frozenset({"attempts"}),
     LogEvent.STOCK_DRIFT_CORRECTED: frozenset({"ticket_type_id", "delta"}),
     LogEvent.RESERVATION_SWEEP_ENQUEUED: frozenset({"count"}),
+    # S-28: the first 12 hex characters of the keyed hash, never the email.
+    AuditAction.USER_IDENTITY_CONFLICT: frozenset({"identity_hash"}),
+    AuditAction.RATE_LIMIT_EXCEEDED: frozenset({"bucket"}),
+    AuditAction.WEBHOOK_SIGNATURE_INVALID: frozenset({"webhook"}),
+    AuditAction.INPUT_VALIDATION_FAILED: frozenset({"fields"}),
 }
+
+
+def _catalogued(event: object) -> LogEvent | AuditAction | None:
+    if isinstance(event, LogEvent | AuditAction):
+        return event
+    if isinstance(event, str):
+        for catalogue in (LogEvent, AuditAction):
+            if event in catalogue:
+                return catalogue(event)
+    return None
 
 
 def allowed_keys(event: object) -> frozenset[str]:
     """Schema keys plus the fields declared for `event` (none for third-party lines)."""
-    if isinstance(event, LogEvent):
-        return SCHEMA_KEYS | EVENT_FIELDS.get(event, frozenset())
-    if isinstance(event, str):
-        try:
-            return SCHEMA_KEYS | EVENT_FIELDS.get(LogEvent(event), frozenset())
-        except ValueError:
-            return SCHEMA_KEYS
-    return SCHEMA_KEYS
+    catalogued = _catalogued(event)
+    if catalogued is None:
+        return SCHEMA_KEYS
+    return SCHEMA_KEYS | EVENT_FIELDS.get(catalogued, frozenset())

@@ -105,9 +105,14 @@ class _TicketLabFormatter(structlog.stdlib.ProcessorFormatter):
 
 def known_secrets(settings: Settings) -> list[str]:
     """Secret values this process holds, redacted wherever they appear (S-26)."""
-    secrets = [settings.db_app_password, settings.redis_password, settings.rabbitmq_password]
-    if settings.db_migrator_password is not None:
-        secrets.append(settings.db_migrator_password)
+    secrets = [
+        settings.db_app_password,
+        settings.redis_password,
+        settings.rabbitmq_password,
+        settings.identity_pepper,
+        *settings.origin_verify_secret,
+    ]
+    secrets += [s for s in (settings.db_migrator_password, settings.jwt_dev_secret) if s]
     return [secret.get_secret_value() for secret in secrets]
 
 
