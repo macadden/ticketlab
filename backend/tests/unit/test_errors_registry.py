@@ -117,6 +117,7 @@ def test_every_error_survives_pickling() -> None:
     # Otherwise Celery logs and stores a wrapper instead of the error (task.failed, exc_type).
     samples: list[TicketLabError] = [
         ports.DependencyUnavailable(log_context={"dependency": "redis"}),
+        ports.CommitOutcomeUnknown(log_context={"dependency": "postgres"}),
         domain.RateLimited(7, log_context={"bucket": "ip"}),
         domain.Unauthenticated(domain.TokenRejection.EXPIRED),
         domain.InvalidRequest((domain.FieldError("title", "too_long", "Too long"),)),

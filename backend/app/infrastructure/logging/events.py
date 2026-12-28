@@ -85,6 +85,7 @@ EVENT_FIELDS: dict[LogEvent | AuditAction, frozenset[str]] = {
     LogEvent.RESERVATION_SWEEP_ENQUEUED: frozenset({"count"}),
     # S-28: the first 12 hex characters of the keyed hash, never the email.
     AuditAction.USER_IDENTITY_CONFLICT: frozenset({"identity_hash"}),
+    AuditAction.RESERVATION_CREATED: frozenset({"quantity", "total_cents"}),
     AuditAction.RATE_LIMIT_EXCEEDED: frozenset({"bucket"}),
     AuditAction.WEBHOOK_SIGNATURE_INVALID: frozenset({"webhook"}),
     AuditAction.INPUT_VALIDATION_FAILED: frozenset({"fields"}),

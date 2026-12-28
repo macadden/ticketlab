@@ -5,11 +5,13 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 from app.domain.events import Event, TicketType
+from app.domain.reservations import Reservation
 
 
 class DomainEventType(StrEnum):
     EVENT_PUBLISHED = "EventPublished"
     EVENT_UPDATED = "EventUpdated"
+    RESERVATION_EXPIRED = "ReservationExpired"
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,6 +26,16 @@ def event_published(event: Event, ticket_types: Sequence[TicketType]) -> DomainE
 
 def event_updated(event: Event, ticket_types: Sequence[TicketType]) -> DomainEvent:
     return _search_document(DomainEventType.EVENT_UPDATED, event, ticket_types)
+
+
+def reservation_expired(reservation: Reservation) -> DomainEvent:
+    return DomainEvent(
+        type=DomainEventType.RESERVATION_EXPIRED,
+        payload={
+            "reservation_id": str(reservation.id),
+            "buyer_id": str(reservation.buyer_id),
+        },
+    )
 
 
 def _search_document(

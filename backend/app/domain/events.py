@@ -10,6 +10,7 @@ from app.domain.audit import Operation
 from app.domain.errors import (
     EventChangeRejection,
     EventNotEditable,
+    EventNotOnSale,
     EventNotPublishable,
     FieldError,
     InvalidRequest,
@@ -98,6 +99,19 @@ class Event:
             )
         self.status = EventStatus.PUBLISHED
         self.version += 1
+
+    @property
+    def visible_to_buyers(self) -> bool:
+        """A buyer must not learn that a draft exists: it is answered like an unknown event."""
+        return self.status is not EventStatus.DRAFT
+
+    def ensure_on_sale(self, now: datetime) -> None:
+        """PUBLISHED, already open and not started yet (F1 step 5)."""
+        opened = self.on_sale_at is None or now >= self.on_sale_at
+        if self.status is not EventStatus.PUBLISHED or not opened or now >= self.starts_at:
+            raise EventNotOnSale(
+                log_context={"resource_type": "event", "resource_id": str(self.id)}
+            )
 
     def _rejection(self, reason: EventChangeRejection, operation: Operation) -> EventNotEditable:
         return EventNotEditable(

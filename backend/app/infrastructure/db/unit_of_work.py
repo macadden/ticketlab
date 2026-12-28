@@ -10,35 +10,49 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 
 import asyncpg  # type: ignore[import-untyped]
 import sqlalchemy.exc
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import Select, delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.domain.errors import TicketLabError
+from app.domain.errors import IdempotencyKeyReused, ReservationAlreadyActive, TicketLabError
 from app.domain.events import Event, EventStatus, TicketType
 from app.domain.ids import new_id
 from app.domain.outbox import DomainEvent
+from app.domain.reservations import Reservation, ReservationItem, ReservationStatus
 from app.domain.users import User
 from app.infrastructure.db.models import (
     EventRow,
     EventStaffRow,
     OutboxEventRow,
+    ReservationItemRow,
+    ReservationRow,
     TicketTypeRow,
     UserRow,
 )
-from app.infrastructure.errors import DependencyUnavailable, TransactionAborted
+from app.infrastructure.errors import (
+    CommitOutcomeUnknown,
+    DependencyUnavailable,
+    TransactionAborted,
+)
 from app.ports.persistence import UnitOfWork
 
 # deadlock_detected and serialization_failure: nothing was committed.
 _ABORTED = frozenset({"40P01", "40001"})
 # Connection, resources, operator intervention (statement_timeout included) and system errors.
 _UNAVAILABLE_CLASSES = ("08", "53", "57", "58")
+# The same without 53: out of resources, PostgreSQL refused the COMMIT and stored nothing.
+_UNKNOWN_COMMIT_CLASSES = ("08", "57", "58")
 
 
-def _translate(exc: sqlalchemy.exc.DBAPIError) -> TicketLabError | None:
+def _translate(
+    exc: sqlalchemy.exc.DBAPIError, *, commit_sent: bool = False
+) -> TicketLabError | None:
     sqlstate = getattr(exc.orig, "sqlstate", None)
     if sqlstate in _ABORTED:
         return TransactionAborted(log_context={"dependency": "postgres"})
+    lost = isinstance(sqlstate, str) and sqlstate.startswith(_UNKNOWN_COMMIT_CLASSES)
+    if commit_sent and (lost or exc.connection_invalidated):
+        return CommitOutcomeUnknown(log_context={"dependency": "postgres"})
     unavailable = isinstance(sqlstate, str) and sqlstate.startswith(_UNAVAILABLE_CLASSES)
     if unavailable or exc.connection_invalidated:
         return DependencyUnavailable(log_context={"dependency": "postgres"})
@@ -204,6 +218,163 @@ class SqlEventRepository:
         )
         return deleted is not None
 
+    async def hold_units(
+        self, event_id: uuid.UUID, ticket_type_id: uuid.UUID, quantity: int
+    ) -> int | None:
+        price_cents: int | None = await self._session.scalar(
+            update(TicketTypeRow)
+            .where(
+                TicketTypeRow.id == ticket_type_id,
+                TicketTypeRow.event_id == event_id,
+                TicketTypeRow.sold + TicketTypeRow.held + quantity <= TicketTypeRow.capacity,
+            )
+            .values(held=TicketTypeRow.held + quantity)
+            .returning(TicketTypeRow.price_cents)
+            .execution_options(synchronize_session=False)
+        )
+        return price_cents
+
+    async def release_units(self, ticket_type_id: uuid.UUID, quantity: int) -> None:
+        # held >= 0 is a CHECK: releasing twice would fail, never go below zero.
+        await self._session.execute(
+            update(TicketTypeRow)
+            .where(TicketTypeRow.id == ticket_type_id)
+            .values(held=TicketTypeRow.held - quantity)
+            .execution_options(synchronize_session=False)
+        )
+
+
+# Unique constraints of reservations and the error each one means (15-errors.md, principle 6).
+_RESERVATION_CONFLICTS: dict[str, type[TicketLabError]] = {
+    "uq_reservations_buyer_event_held": ReservationAlreadyActive,
+    # A duplicate for the same event waits on the advisory lock and then finds the stored key, so
+    # only the same key sent for another event reaches this constraint.
+    "uq_reservations_buyer_idempotency_key": IdempotencyKeyReused,
+}
+
+
+def _violated_constraint(exc: sqlalchemy.exc.IntegrityError) -> str | None:
+    cause = getattr(exc.orig, "__cause__", None)
+    name = getattr(cause, "constraint_name", None)
+    return name if isinstance(name, str) else None
+
+
+class SqlReservationRepository:
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def lock_identity(self, event_id: uuid.UUID, identity_hash: str) -> None:
+        key = func.hashtextextended(f"{event_id}:{identity_hash}", 0)
+        await self._session.execute(select(func.pg_advisory_xact_lock(key)))
+
+    async def by_key(self, buyer_id: uuid.UUID, idempotency_key: str) -> Reservation | None:
+        return await self._one(
+            select(ReservationRow).where(
+                ReservationRow.buyer_id == buyer_id,
+                ReservationRow.idempotency_key == idempotency_key,
+            )
+        )
+
+    async def lock_active(self, buyer_id: uuid.UUID, event_id: uuid.UUID) -> bool:
+        active = await self._session.scalar(
+            select(ReservationRow.id)
+            .where(
+                ReservationRow.buyer_id == buyer_id,
+                ReservationRow.event_id == event_id,
+                ReservationRow.status == ReservationStatus.HELD.value,
+            )
+            .with_for_update()
+        )
+        return active is not None
+
+    async def units_of_identity(self, event_id: uuid.UUID, identity_hash: str) -> int:
+        counted = (ReservationStatus.HELD.value, ReservationStatus.CONFIRMED.value)
+        units = await self._session.scalar(
+            select(func.sum(ReservationItemRow.quantity))
+            .join(ReservationRow, ReservationRow.id == ReservationItemRow.reservation_id)
+            .join(UserRow, UserRow.id == ReservationRow.buyer_id)
+            .where(
+                UserRow.identity_hash == identity_hash,
+                ReservationRow.event_id == event_id,
+                ReservationRow.status.in_(counted),
+            )
+        )
+        return units or 0
+
+    async def add(self, reservation: Reservation) -> None:
+        try:
+            await self._session.execute(
+                insert(ReservationRow).values(
+                    id=reservation.id,
+                    buyer_id=reservation.buyer_id,
+                    event_id=reservation.event_id,
+                    status=reservation.status.value,
+                    created_at=reservation.created_at,
+                    expires_at=reservation.expires_at,
+                    total_cents=reservation.total_cents,
+                    idempotency_key=reservation.idempotency_key,
+                    idempotency_fingerprint=reservation.idempotency_fingerprint,
+                )
+            )
+        except sqlalchemy.exc.IntegrityError as exc:
+            conflict = _RESERVATION_CONFLICTS.get(_violated_constraint(exc) or "")
+            if conflict is None:
+                raise
+            about = {"resource_type": "event", "resource_id": str(reservation.event_id)}
+            raise conflict(log_context=about) from exc
+        await self._session.execute(
+            insert(ReservationItemRow),
+            [
+                {
+                    "reservation_id": reservation.id,
+                    "ticket_type_id": item.ticket_type_id,
+                    "quantity": item.quantity,
+                    "unit_price_cents": item.unit_price_cents,
+                }
+                for item in reservation.items
+            ],
+        )
+
+    async def get(self, reservation_id: uuid.UUID) -> Reservation | None:
+        return await self._one(select(ReservationRow).where(ReservationRow.id == reservation_id))
+
+    async def get_for_update(self, reservation_id: uuid.UUID) -> Reservation | None:
+        return await self._one(
+            select(ReservationRow).where(ReservationRow.id == reservation_id).with_for_update()
+        )
+
+    async def save_status(self, reservation: Reservation) -> None:
+        await self._session.execute(
+            update(ReservationRow)
+            .where(ReservationRow.id == reservation.id)
+            .values(status=reservation.status.value)
+            .execution_options(synchronize_session=False)
+        )
+
+    async def _one(self, query: Select[ReservationRow]) -> Reservation | None:
+        row = await self._session.scalar(query.execution_options(populate_existing=True))
+        if row is None:
+            return None
+        items = await self._session.scalars(
+            select(ReservationItemRow)
+            .where(ReservationItemRow.reservation_id == row.id)
+            .order_by(ReservationItemRow.ticket_type_id)  # the lock order of ticket types
+        )
+        return Reservation(
+            id=row.id,
+            buyer_id=row.buyer_id,
+            event_id=row.event_id,
+            status=ReservationStatus(row.status),
+            created_at=row.created_at,
+            expires_at=row.expires_at,
+            idempotency_key=row.idempotency_key,
+            idempotency_fingerprint=row.idempotency_fingerprint,
+            items=tuple(
+                ReservationItem(item.ticket_type_id, item.quantity, item.unit_price_cents)
+                for item in items
+            ),
+        )
+
 
 class SqlOutbox:
     def __init__(self, session: AsyncSession, correlation_id: uuid.UUID | None) -> None:
@@ -225,6 +396,7 @@ class SqlUnitOfWork:
     def __init__(self, session: AsyncSession, correlation_id: uuid.UUID | None) -> None:
         self.users = SqlUserRepository(session)
         self.events = SqlEventRepository(session)
+        self.reservations = SqlReservationRepository(session)
         self.outbox = SqlOutbox(session, correlation_id)
 
 
@@ -238,11 +410,15 @@ class SqlTransactions:
 
     @asynccontextmanager
     async def _transaction(self) -> AsyncIterator[UnitOfWork]:
+        # Nothing is sent between the end of the block and COMMIT, because the repositories execute
+        # their statements at once. So a failure before this turns True stored nothing.
+        commit_sent = False
         try:
             async with self._session.begin():
                 yield SqlUnitOfWork(self._session, self._correlation_id)
+                commit_sent = True
         except sqlalchemy.exc.DBAPIError as exc:
-            translated = _translate(exc)
+            translated = _translate(exc, commit_sent=commit_sent)
             if translated is None:
                 raise
             raise translated from exc
@@ -253,4 +429,5 @@ class SqlTransactions:
             sqlalchemy.exc.TimeoutError,
             OSError,
         ) as exc:
-            raise DependencyUnavailable(log_context={"dependency": "postgres"}) from exc
+            failure = CommitOutcomeUnknown if commit_sent else DependencyUnavailable
+            raise failure(log_context={"dependency": "postgres"}) from exc

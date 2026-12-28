@@ -30,6 +30,9 @@ class AuditAction(StrEnum):
     EVENT_PUBLISHED = "event.published"
     EVENT_PUBLISH_REJECTED = "event.publish_rejected"
     POSTER_REJECTED = "poster.rejected"
+    RESERVATION_CREATED = "reservation.created"
+    RESERVATION_REPLAYED = "reservation.replayed"
+    RESERVATION_EXPIRED = "reservation.expired"
     RESERVATION_REJECTED = "reservation.rejected"
     # Security failures
     AUTH_TOKEN_REJECTED = "auth.token_rejected"
@@ -54,6 +57,8 @@ class Operation(StrEnum):
     TICKET_TYPE_DELETE = "ticket_type.delete"
     POSTER_CONFIRM = "poster.confirm"
     RESERVATION_CREATE = "reservation.create"
+    RESERVATION_READ = "reservation.read"
+    RESERVATION_EXPIRE = "reservation.expire"
     REQUEST_AUTHENTICATE = "request.authenticate"
     REQUEST_AUTHORIZE = "request.authorize"
     REQUEST_VALIDATE = "request.validate"

@@ -2,8 +2,8 @@
 
 `Transactions` opens one transaction per use case: it commits when the block ends and rolls back on
 any exception. Implementations translate driver errors into DependencyUnavailable or
-TransactionAborted (15-errors.md, principle 6). Audit events are recorded after the block, once the
-change is committed.
+TransactionAborted and, once COMMIT was sent, CommitOutcomeUnknown (15-errors.md, principle 6).
+Audit events are recorded after the block, once the change is committed.
 """
 
 import uuid
@@ -13,6 +13,7 @@ from typing import Protocol
 
 from app.domain.events import Event, TicketType
 from app.domain.outbox import DomainEvent
+from app.domain.reservations import Reservation
 from app.domain.users import User
 
 
@@ -53,6 +54,48 @@ class EventRepository(Protocol):
 
     async def delete_ticket_type(self, event_id: uuid.UUID, ticket_type_id: uuid.UUID) -> bool: ...
 
+    async def hold_units(
+        self, event_id: uuid.UUID, ticket_type_id: uuid.UUID, quantity: int
+    ) -> int | None:
+        """Add to `held` if the capacity allows it; the price in cents, or None when it does not.
+
+        Locks the row: callers go through ticket types in ticket_type_id order (05-async.md).
+        """
+        ...
+
+    async def release_units(self, ticket_type_id: uuid.UUID, quantity: int) -> None:
+        """Take from `held`; same lock order."""
+        ...
+
+
+class ReservationRepository(Protocol):
+    async def lock_identity(self, event_id: uuid.UUID, identity_hash: str) -> None:
+        """Serialise the reservations of one identity for one event until the transaction ends.
+
+        Taken before any row lock; rows committed meanwhile are visible to the next statement.
+        """
+        ...
+
+    async def by_key(self, buyer_id: uuid.UUID, idempotency_key: str) -> Reservation | None: ...
+
+    async def lock_active(self, buyer_id: uuid.UUID, event_id: uuid.UUID) -> bool:
+        """Lock the buyer's HELD reservation of the event; False when there is none."""
+        ...
+
+    async def units_of_identity(self, event_id: uuid.UUID, identity_hash: str) -> int:
+        """Units HELD or CONFIRMED by every account of the identity (S-22)."""
+        ...
+
+    async def add(self, reservation: Reservation) -> None:
+        """Raises ReservationAlreadyActive, or IdempotencyKeyReused if another event has the key."""
+        ...
+
+    async def get(self, reservation_id: uuid.UUID) -> Reservation | None: ...
+
+    async def get_for_update(self, reservation_id: uuid.UUID) -> Reservation | None: ...
+
+    async def save_status(self, reservation: Reservation) -> None: ...
+
 
 class Outbox(Protocol):
     async def add(self, event: DomainEvent) -> None: ...
@@ -64,6 +107,9 @@ class UnitOfWork(Protocol):
 
     @property
     def events(self) -> EventRepository: ...
+
+    @property
+    def reservations(self) -> ReservationRepository: ...
 
     @property
     def outbox(self) -> Outbox: ...

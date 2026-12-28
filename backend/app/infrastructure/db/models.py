@@ -49,6 +49,8 @@ class UserRow(Base):
         UniqueConstraint("auth_issuer", "auth_subject", name="uq_users_auth_issuer_auth_subject"),
         UniqueConstraint("email", name="uq_users_email"),
         UniqueConstraint("auth_issuer", "identity_hash", name="uq_users_issuer_identity"),
+        # The purchase limit looks an identity up whatever its issuer (F1 step 7.3, S-22).
+        Index("ix_users_identity_hash", "identity_hash"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=new_id)

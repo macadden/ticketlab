@@ -1,14 +1,18 @@
 """Reservation lifecycle as a transitions table (docs/spec/03-domain.md, 10-design.md)."""
 
+import hashlib
+import json
 import uuid
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
 
-from app.domain.errors import InvalidReservationTransition
+from app.domain.errors import InvalidReservationTransition, TicketLimitExceeded
 
 HOLD_DURATION = timedelta(minutes=10)
 MAX_UNITS_PER_RESERVATION = 6
+MAX_UNITS_PER_IDENTITY = 6  # per event, HELD plus CONFIRMED (business rules 2 and 11)
 
 
 class ReservationStatus(StrEnum):
@@ -34,6 +38,34 @@ def hold_expiry(created_at: datetime, event_starts_at: datetime) -> datetime:
 
 
 @dataclass(frozen=True, slots=True)
+class ReservationLine:
+    """What the buyer asks for: units of one ticket type."""
+
+    ticket_type_id: uuid.UUID
+    quantity: int
+
+
+def in_lock_order(lines: Iterable[ReservationLine]) -> tuple[ReservationLine, ...]:
+    """Sorted by ticket_type_id: no two reservations lock rows in opposite order (05-async.md)."""
+    return tuple(sorted(lines, key=lambda line: line.ticket_type_id))
+
+
+def request_fingerprint(event_id: uuid.UUID, lines: Iterable[ReservationLine]) -> str:
+    """Hex SHA-256 of the canonical request (03-domain.md); the order of the items is irrelevant."""
+    items = [[str(line.ticket_type_id), line.quantity] for line in in_lock_order(lines)]
+    canonical = json.dumps({"event_id": str(event_id), "items": items}, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def ensure_within_limit(event_id: uuid.UUID, already: int, requested: int) -> None:
+    """At most 6 units per identity and event. `already` is read under the advisory lock (S-05)."""
+    if already + requested > MAX_UNITS_PER_IDENTITY:
+        raise TicketLimitExceeded(
+            log_context={"resource_type": "event", "resource_id": str(event_id)}
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class ReservationItem:
     ticket_type_id: uuid.UUID
     quantity: int
@@ -45,13 +77,21 @@ class Reservation:
     id: uuid.UUID
     buyer_id: uuid.UUID
     event_id: uuid.UUID
+    created_at: datetime
     expires_at: datetime
     items: tuple[ReservationItem, ...]
+    # Never returned by the API and never logged (03-domain.md, S-26).
+    idempotency_key: str
+    idempotency_fingerprint: str
     status: ReservationStatus = ReservationStatus.HELD
 
     @property
     def total_cents(self) -> int:
         return sum(item.quantity * item.unit_price_cents for item in self.items)
+
+    @property
+    def units(self) -> int:
+        return sum(item.quantity for item in self.items)
 
     def is_overdue(self, now: datetime) -> bool:
         """Still HELD past its deadline: the expiry task has not run yet."""

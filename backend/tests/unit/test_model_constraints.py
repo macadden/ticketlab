@@ -93,6 +93,7 @@ def test_lookup_indexes() -> None:
         if not index.unique
     }
     assert plain == {
+        "ix_users_identity_hash": ("users", ("identity_hash",)),
         "ix_events_status_starts_at": ("events", ("status", "starts_at")),
         "ix_events_organizer_id": ("events", ("organizer_id",)),
         "ix_ticket_types_event_id": ("ticket_types", ("event_id",)),

@@ -6,6 +6,7 @@ from app.domain.audit import Operation
 from app.domain.errors import (
     EventChangeRejection,
     EventNotEditable,
+    EventNotOnSale,
     EventNotPublishable,
     InvalidRequest,
 )
@@ -152,3 +153,26 @@ def test_a_refusal_lists_every_reason_and_logs_the_first(
         "resource_type": "event",
         "resource_id": str(event.id),
     }
+
+
+@pytest.mark.parametrize(
+    ("status", "on_sale_at", "now", "on_sale"),
+    [
+        (EventStatus.PUBLISHED, None, NOW, True),
+        (EventStatus.PUBLISHED, NOW, NOW, True),
+        (EventStatus.PUBLISHED, NOW + timedelta(seconds=1), NOW, False),
+        (EventStatus.PUBLISHED, None, NOW + HOUR, False),
+        (EventStatus.DRAFT, None, NOW, False),
+        (EventStatus.CANCELLED, None, NOW, False),
+    ],
+)
+def test_on_sale_from_the_opening_until_the_start(
+    status: EventStatus, on_sale_at: datetime | None, now: datetime, on_sale: bool
+) -> None:
+    event = _event(status)
+    event.on_sale_at = on_sale_at
+    if on_sale:
+        event.ensure_on_sale(now)
+    else:
+        with pytest.raises(EventNotOnSale):
+            event.ensure_on_sale(now)
