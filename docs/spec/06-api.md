@@ -30,8 +30,8 @@ are generated from.
 | `GET /api/v1/organizer/events/{id}/door-staff` | organizer (owner) | CU-15 | Emails and `created_at` only; never whether the account exists or the assignment is active |
 | `POST /api/v1/events/{id}/queue` | authenticated, DNI verified before the event's cutoff, Turnstile | CU-17 (iteration 2) | Body `{turnstile_token}`; 202 `{status, opens_at}` with `status` in `waiting_for_draw`, `drawing`, `queued`; never a position (the schema has no such field); joining twice answers the same; 403 `identity_verification_required` or `identity_verified_too_late` (with `cutoff_at`); see F8 |
 | `GET /api/v1/events/{id}/queue/me` | authenticated | CU-17 (iteration 2) | `{status, position?, retry_after_s, admission_token?, reservation_id?, sold_out}` with `status` in `waiting_for_draw`, `drawing`, `queued`, `admitted`, `admission_used`, `admission_expired`; `position` only from `queued`; `admission_token` only with `admitted` (the same token on every poll); `reservation_id` only with `admission_used` while that reservation is `HELD`; 404 `not_found` when the caller has not joined |
-| `POST /api/v1/reservations` | authenticated | CU-06 | Header `Idempotency-Key` required (1–64 chars; same key and body → 200 with the stored reservation, same key and different body → 422 `idempotency_key_reused`); from iteration 2, `X-Admission-Token` for queued events and `X-Human-Token` when risk requires it |
-| `GET /api/v1/reservations/{id}` | buyer (owner) | CU-06 | Includes `expires_at` and `server_time` |
+| `POST /api/v1/reservations` | authenticated | CU-06 | Header `Idempotency-Key` required (1–64 chars; same key and body → 200 with the stored reservation, same key and different body → 422 `idempotency_key_reused`; missing → 400 `idempotency_key_required`, checked after the rest of the request; malformed → 422 `validation_error`). Body `{event_id, items: [{ticket_type_id, quantity}]}`. 201 with `id`, `event_id`, `status`, `expires_at`, `server_time`, `created_at`, `currency`, `total_cents` and `items[{ticket_type_id, name, quantity, unit_price_cents}]`; never the buyer id, the key or the fingerprint; from iteration 2, `X-Admission-Token` for queued events and `X-Human-Token` when risk requires it |
+| `GET /api/v1/reservations/{id}` | buyer (owner) | CU-06 | The same body as `POST` |
 | `DELETE /api/v1/reservations/{id}` | buyer (owner) | CU-06 | Cancels a `HELD` reservation; counts as an abandonment (S-23) |
 | `POST /api/v1/reservations/{id}/checkout` | buyer (owner) | CU-07 | Idempotent: 201 with a new `PENDING` payment, or 200 with the existing one; body `{payment_id, redirect_url}` |
 | `GET /api/v1/fake-gateway/payments/{id}` | buyer (owner), `fake_gateway_enabled` | CU-07 | Payment summary and the four test cards |
@@ -179,10 +179,8 @@ how each error is logged are in `15-errors.md`; that file is the source of truth
   "type": "https://ticketlab.dev/errors/stock_unavailable",
   "title": "Not enough tickets available",
   "status": 409,
-  "detail": "Ticket type 019a4b7e-71aa-7c02-8e1f-0b9d3c2a4e10 has 1 ticket left.",
   "code": "stock_unavailable",
-  "request_id": "019a4b7e-6c1d-7f3a-9b2e-5d8c4a1f0e77",
-  "errors": []
+  "request_id": "019a4b7e-6c1d-7f3a-9b2e-5d8c4a1f0e77"
 }
 ```
 

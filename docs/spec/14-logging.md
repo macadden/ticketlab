@@ -231,7 +231,7 @@ WARNING keeps its meaning.
 | `poster.stored` (sec `upload_stored`) | INFO | success | Magic bytes valid |
 | `poster.rejected` (sec `upload_validation`) | WARNING | failure | Not JPEG or PNG, or too large; object deleted (S-07) |
 | `door_staff.granted`, `door_staff.revoked` (sec `authz_change`) | INFO | success | CU-15; `resource_id` is the event id; the email is never logged |
-| `reservation.created` | INFO | success | F1; quantities and `total_cents` |
+| `reservation.created` | INFO | success | F1; `quantity` (units in total) and `total_cents` |
 | `reservation.replayed` | INFO | success | Same `Idempotency-Key` and same request: stored reservation returned |
 | `reservation.rejected` | INFO | failure | `stock_unavailable`, `reservation_already_active`, `ticket_limit_exceeded`, `event_not_on_sale`, `unknown_ticket_type` in `reason` |
 | `reservation.cancelled` | INFO | success | Buyer cancels; counts as an abandonment (S-23) |
@@ -282,7 +282,7 @@ WARNING keeps its meaning.
 | Event | Level | Outcome | When |
 | --- | --- | --- | --- |
 | `task.succeeded` | INFO | success | Task finished and changed state; `duration_ms` |
-| `task.noop` | INFO | success | Idempotency guard: already processed, not `HELD`, not `PENDING_PDF` |
+| `task.noop` | INFO | success | Idempotency guard: already processed, not `HELD`, not `PENDING_PDF`; also a reservation that is not due yet and was sent again |
 | `task.retry_scheduled` | WARNING | failure | Transient error; `attempt`, `countdown_s`, `exc_type` |
 | `task.failed` | ERROR | error | Out of retries or non-retryable unexpected error; message dead-lettered (`05-async.md`) |
 | `outbox.relayed` | INFO | success | Only when the batch was not empty; `count` |
@@ -290,7 +290,7 @@ WARNING keeps its meaning.
 | `outbox.backlog_stale` | CRITICAL | error | Oldest unpublished row older than 5 minutes |
 | `stock.drift_corrected` | WARNING | success | `reconcile_stock` found Redis different from PostgreSQL; `ticket_type_id`, `delta` |
 | `queue.cache_rebuilt` | WARNING | success | Iteration 2: `queue_drawn_at` was set but `wr:{event_id}:drawn` was missing (Redis restarted, or the draw died after committing), so the sorted set was rebuilt from `queue_entries` (F8); `count` |
-| `reservation.sweep_enqueued` | INFO | success | `sweep_expired_reservations` found overdue `HELD` rows; `count` (only when not zero). A non-zero count means countdown messages are being lost or delayed |
+| `reservation.sweep_enqueued` | INFO | success | `sweep_expired_reservations` found overdue `HELD` rows; `count` (only when not zero). A non-zero count means timer messages are being lost or delayed |
 | `event.schema_invalid` | WARNING | failure | Lambda received an event with the wrong `source` or detail schema (S-13) |
 | `notification.stored`, `notification.duplicate` | INFO | success | `notifications` Lambda |
 | `search.indexed`, `search.version_conflict` | INFO | success | `search_indexer`; a version conflict is success (S-13) |
@@ -479,7 +479,7 @@ Logging is tested like any other behaviour. Tests live in `backend/tests/logging
 | `test_sql_parameters.py` | A database error logged with its stack trace never shows the bound values (`hide_parameters=True` on both engines) nor PostgreSQL's `DETAIL` text, which quotes the row (`Redact`) |
 | `test_ip_hash.py` | `ip_hash` from the socket peer locally (never `X-Forwarded-For`) and from `CloudFront-Viewer-Address` in `aws` (IPv4, IPv6 with and without brackets as its /64, IPv4-mapped); no `ip_hash` when the origin check failed |
 | `test_log_injection.py` | A `User-Agent` with CR, LF, NUL, NEL and ANSI escapes produces one line with the characters escaped, for both renderers; `U+2028`/`U+2029` are escaped; long values and stack traces are capped |
-| `test_correlation.py` | A reservation request's `request_id` appears as `correlation_id` in the `expire_reservation` task log and in the outbox row (Day 3B, with the first real task) |
+| `tests/integration/test_expiry_worker.py` | A reservation request's `request_id` appears as `correlation_id` in the `expire_reservation` task log, on every tick, and in the outbox row (it needs the real worker, so it lives with the integration tests and carries the `logging` marker) |
 | `test_task_logging.py` | Task context bound before and cleared after each task; a missing or foreign correlation id is replaced; `task.retry_scheduled` and `task.failed` with their fields; only Celery's duplicate of the task failure is dropped. `tests/integration/test_dead_letter.py` checks the same on a real worker: one retry, exactly one ERROR line, one `correlation_id` |
 | `test_levels.py` | A 404 logs no WARNING or ERROR; a forced exception logs exactly one `error.unhandled` at ERROR and answers the 500 with `request_id` only; a handled `DependencyUnavailable` logs once without a stack trace; a failing processor falls back to the minimal line |
 | `test_startup.py` | Invalid settings log one `config.invalid` line (names and types, no values) and exit 78; `AwsInfrastructure` refuses `DEBUG`, `console` and `log_strict` |

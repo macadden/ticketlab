@@ -37,7 +37,7 @@ Authorisation model:
 | CU-03 | Organizer | Upload the event poster | S3 presigned POST, magic-byte validation, CloudFront | MVP |
 | CU-04 | Organizer | Publish the event | Outbox + Celery → EventBridge → Lambda → OpenSearch | MVP |
 | CU-05 | Buyer | Search events by text, city and date | OpenSearch, Redis catalogue cache | MVP |
-| CU-06 | Buyer | Reserve tickets for 10 minutes | Redis (Lua stock counter), Celery countdown, RabbitMQ | MVP |
+| CU-06 | Buyer | Reserve tickets for 10 minutes | Redis (Lua stock counter), Celery, RabbitMQ wait queues | MVP |
 | CU-07 | Gateway | Approve or reject a payment (webhook) | HMAC-signed webhook, idempotent Celery task | MVP |
 | CU-08 | System | Issue PDF tickets with a signed QR | Celery `tickets` queue, S3, EdDSA JWT with key from Secrets Manager | MVP |
 | CU-09 | Buyer | List and download my tickets | S3 presigned GET, RTK Query | MVP |

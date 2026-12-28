@@ -17,7 +17,7 @@ sequenceDiagram
   A->>R: Lua: reserve stock (fast filter)
   R-->>A: OK
   A->>P: UPDATE ticket_types SET held = held + q WHERE fits; INSERT reservation HELD
-  A->>C: expire_reservation(countdown=600)
+  A->>C: expire_reservation, waits in RabbitMQ until expires_at
   A-->>F: 201 + expires_at
   F->>A: POST /reservations/{id}/checkout
   A-->>F: redirect URL
@@ -78,15 +78,18 @@ Every authenticated request, local or AWS, follows the same steps; only the toke
 
 ## F1 · Reserve (CU-06)
 
-1. `POST /api/v1/reservations` with `event_id`, `items: [{ticket_type_id, quantity}]` and the
-   `Idempotency-Key` header (1–64 characters from `[A-Za-z0-9_-]`). The API computes
-   `idempotency_fingerprint` (SHA-256 of `event_id` and the items sorted by `ticket_type_id`). If
-   (`buyer_id`, key) already exists with the same fingerprint, return that reservation with 200
-   (`reservation.replayed`); with a different fingerprint, answer 422 `idempotency_key_reused`
-   (`idempotency.key_reused`). A concurrent duplicate that loses the unique-index race is answered the
-   same way after reading the winner's row.
-2. GCRA rate limits in Redis: 5 per minute per identity and 20 per minute per client IP, as independent buckets (S-05).
-3. Anti-bot chain (`12-bot-defense.md`): MVP checks that no abandonment penalty is active (S-23).
+1. `POST /api/v1/reservations`, authenticated. GCRA rate limits in Redis: 5 per minute per identity and
+   20 per minute per client IP, as independent buckets (S-05).
+2. Request shape: `event_id`, 1 to 6 `items: [{ticket_type_id, quantity}]` with distinct
+   `ticket_type_id`s, each quantity 1 to 6 and a total of at most 6 (422 `validation_error`), and the
+   `Idempotency-Key` header: missing, 400 `idempotency_key_required`; not 1–64 characters from
+   `[A-Za-z0-9_-]`, 422 `validation_error`.
+3. Idempotency, then the anti-bot chain. The API computes `idempotency_fingerprint` (SHA-256 of
+   `event_id` and the items sorted by `ticket_type_id`). If (`buyer_id`, key) already exists with the
+   same fingerprint, return that reservation with 200 (`reservation.replayed`), whatever its status and
+   without enqueueing anything; with a different fingerprint, answer 422 `idempotency_key_reused`
+   (`idempotency.key_reused`).
+   Anti-bot (`12-bot-defense.md`): MVP checks that no abandonment penalty is active (S-23, Day 3C).
    Iteration 2 adds, for queued events only, a DNI verified before the event's cutoff (403
    `identity_verification_required` or `identity_verified_too_late`, S-29) and a valid single-use
    `X-Admission-Token` (S-21), plus the `RiskPolicy` score, which may require `X-Human-Token` (S-24, S-25).
@@ -94,12 +97,13 @@ Every authenticated request, local or AWS, follows the same steps; only the toke
    `exp`, that its `jti` equals the caller's `queue_entries.admission_jti`, and that no reservation
    already carries that `jti`, so a replay is refused before it touches stock (403
    `admission_required`).
-4. Request validation: 1 to 6 items, distinct `ticket_type_id`s, each quantity 1 to 6 and a total of
-   at most 6 (422 `validation_error`); every ticket type belongs to the event (422
-   `unknown_ticket_type`). Items are processed sorted by `ticket_type_id` everywhere (Lua keys,
-   `UPDATE`s, releases), so two concurrent reservations never lock rows in opposite order.
-5. Event checks: `PUBLISHED`, `now >= on_sale_at` when set, and `now < starts_at` (409
-   `event_not_on_sale`).
+4. Every ticket type belongs to the event (422 `unknown_ticket_type`). An unknown event and a `DRAFT`
+   one get this same answer, body included: a buyer must not learn that a draft exists. Items are
+   processed sorted by `ticket_type_id` everywhere (Lua keys, `UPDATE`s, releases), so two concurrent
+   reservations never lock rows in opposite order.
+5. Event checks, for an event buyers can see: `PUBLISHED`, `now >= on_sale_at` when set, and
+   `now < starts_at` (409 `event_not_on_sale`, also for a cancelled one). Checked again inside step 7,
+   after its waits.
 6. Lua script `reserve_stock` over all `stock:{ticket_type_id}` keys: decrement every key only if all
    have enough stock; otherwise change nothing. A cold key is warmed from PostgreSQL
    (`capacity - sold - held`) with `SET NX` and the script retried once. Redis is only a fast filter
@@ -107,6 +111,10 @@ Every authenticated request, local or AWS, follows the same steps; only the toke
 7. One PostgreSQL transaction (the source of truth for every limit):
    1. `SELECT pg_advisory_xact_lock(hashtextextended(:event_id || ':' || :identity_hash, 0))`
       serialises reservations of the same identity for the same event, whatever account they use.
+      Then the key of step 3 is looked up again: a duplicate that was waiting here finds the stored
+      reservation, releases its own Redis units and is answered as a replay. The same key sent for two
+      events at once takes two different locks; `uq_reservations_buyer_idempotency_key` settles it (422
+      `idempotency_key_reused`). A duplicate that Redis refuses in step 6 gets 409 `stock_unavailable`.
    2. `SELECT id FROM reservations WHERE buyer_id = :buyer_id AND event_id = :event_id AND status = 'HELD' FOR UPDATE`.
       A returned row answers 409 `reservation_already_active` before any ticket type is touched. If
       an expiry, a cancellation or a payment confirmation is changing that reservation, this waits
@@ -136,12 +144,20 @@ Every authenticated request, local or AWS, follows the same steps; only the toke
       `admission_jti`; `uq_reservations_admission_jti` turns a concurrent replay into 403
       `admission_required`. A rollback for any other reason (no stock, limits) leaves the token
       unused, so it stays valid until it expires.
-8. After commit, enqueue `expire_reservation(reservation_id)` with `countdown` = seconds until
-   `expires_at` (at most 600).
+8. After commit, enqueue `expire_reservation(reservation_id)` with the time left until `expires_at` (at
+   most 600 s), which the message waits in RabbitMQ (`05-async.md`, "Waiting"; ADR 0016). If the
+   broker does not take it, the failure goes to `FailureLog` and the answer is still 201: the sweep
+   finds the reservation.
 9. Return 201 with the reservation, `expires_at` and `server_time` (the front computes the countdown
-   from their difference, not from the device clock).
-10. If anything fails after step 6, release the Redis stock in a `finally` (`release_stock`). If the
-    process dies in between, `reconcile_stock` repairs the counter within 5 minutes.
+   from their difference, not from the device clock). Fields in `06-api.md`.
+10. After step 6 the Redis units are released only when the transaction certainly stored nothing: any
+    error before COMMIT is sent (a refusal, `statement_timeout`, a connection lost in an earlier
+    statement, a cancellation) or a COMMIT that PostgreSQL refused. From the moment COMMIT is sent, a
+    lost connection, a timeout, a cancellation or an SQLSTATE of class 08, 57 or 58 is an unknown
+    outcome (`CommitOutcomeUnknown`, `15-errors.md`): nothing is released, the answer is 503 and the
+    client retries with the same key. If a release fails, the failure goes to `FailureLog` and the
+    original answer stands. An unanswered `reserve_stock` is not repeated or released either (503).
+    `reconcile_stock` repairs the counter within 5 minutes in every one of these cases (Day 3C).
 
 The partial unique index makes the "one active reservation" rule hold under concurrency; the
 `CHECK (sold + held <= capacity)` constraint is the last barrier.
@@ -151,10 +167,12 @@ The partial unique index makes the "one active reservation" rule hold under conc
 - `expire_reservation` (05-async) locks the reservation row; if it is `HELD` and `expires_at <= now`
   it sets `EXPIRED`, decrements `held` per item (in `ticket_type_id` order), writes outbox
   `ReservationExpired`, and after commit releases the Redis stock and increments the abandonment
-  counter (S-23). If it is `HELD` but arrives early (clock skew), it re-enqueues itself with the
-  remaining seconds; any other state is a no-op.
+  counter (S-23, Day 3C). If it is `HELD` but not due, it sends itself again with the time left,
+  after its transaction: a hold that ends when the event starts comes back every 30 s (ADR 0016). Any
+  other state is a no-op. If Redis fails after the commit, the failure goes to `FailureLog` and the
+  task finishes: a retry would find `EXPIRED` and do nothing.
 - `sweep_expired_reservations` (Beat, every 60 s) enqueues `expire_reservation` for every `HELD`
-  reservation with `expires_at < now - 30 s`, so a lost or delayed countdown message never leaves a
+  reservation with `expires_at < now - 30 s`, so a lost or delayed message never leaves a
   reservation (and its stock) held forever.
 - `DELETE /api/v1/reservations/{id}` (buyer, owner): only `HELD` (409 `reservation_not_held`
   otherwise); sets `CANCELLED`, decrements `held`, releases Redis stock and increments the

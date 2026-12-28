@@ -54,9 +54,16 @@ Redis and the AMQP port are reachable only inside the Docker network (S-12).
 
 RabbitMQ never changes the arguments or type of an existing queue: a worker that declares it
 differently exits with 406 `PRECONDITION_FAILED`. The queue has to be deleted first, which loses its
-messages. Needed once after Day 3A, because the old `default` queue has no dead-letter exchange. Run
-each step from the repository root, in the same zsh or bash, and go on only when it succeeds. Every
-step can be repeated.
+messages.
+
+Reservation timers wait in `expiry_wait` and `expiry_tick` and move to `default` when their time is up
+(ADR 0016). While `default` does not exist, RabbitMQ drops the ones that expire, and deleting a wait
+queue drops all of its timers. Until Day 3C nothing recovers them: with reservations open, stop `api`,
+keep `worker-default` running for 11 minutes until both wait queues are empty, and only then start.
+
+Needed once after Day 3A, because the old `default` queue has no dead-letter exchange. Run each step
+from the repository root, in the same zsh or bash, and go on only when it succeeds. Every step can be
+repeated.
 
 1. Stop what uses the queue and start RabbitMQ alone:
 
@@ -86,7 +93,8 @@ step can be repeated.
    ```
 
 4. Only after the delete succeeded, `make up`. Repeat step 2: it now shows `default`, `payments` and
-   `tickets` with `x-dead-letter-exchange`, plus `dead_letter`.
+   `tickets` with `x-dead-letter-exchange`, `expiry_wait` and `expiry_tick` with `x-message-ttl`, plus
+   `dead_letter`.
 
 The roles are created only on an empty volume. After changing the database passwords in
 `infra/.env`, the existing roles keep their old passwords until the volume is recreated, which

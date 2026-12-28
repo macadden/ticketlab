@@ -45,7 +45,8 @@ own stable `code`; nothing internal ever reaches the client. The wire format sum
 6. **Translate at the boundary.** Adapters and repositories catch driver errors (`asyncpg`,
    `redis`, `kombu`, `botocore`, `opensearch-py`) and raise TicketLab exceptions; driver
    types never reach services or routers. Repositories map named constraints to domain errors
-   (`uq_reservations_buyer_event_held` → `ReservationAlreadyActive`, `uq_users_issuer_identity` and the
+   (`uq_reservations_buyer_event_held` → `ReservationAlreadyActive`,
+   `uq_reservations_buyer_idempotency_key` → `IdempotencyKeyReused`, `uq_users_issuer_identity` and the
    `users.email` unique → `IdentityConflict`, `uq_payments_reservation_pending` → return the existing
    payment; from iteration 2, `uq_reservations_admission_jti` → `AdmissionRequired` (a replayed
    admission token), `uq_identity_verifications_user_pending` → `IdentityVerificationPending`
@@ -101,14 +102,22 @@ TicketLabError
 ├── RequestError                protocol errors raised by the API layer  INFO
 └── InfrastructureError         unexpected; never shown in detail     ERROR,   outcome=error
     ├── DependencyUnavailable    503   retryable=True, Retry-After: 5
+    │   └── CommitOutcomeUnknown       same code and answer; COMMIT was sent and never answered
     ├── IntegrationError         500   a dependency answered something impossible
     ├── TransactionAborted       500   PostgreSQL 40P01 or 40001; retryable=True (Celery only)
     └── ConfigurationError       —     raised at startup; config.invalid at CRITICAL, exit 78
 ```
 
-`InfrastructureError` and `DependencyUnavailable` live in `app/ports/errors.py`, because the second is
-part of every port's contract; the rest of that branch lives in `app/infrastructure/errors.py`, which
+`InfrastructureError`, `DependencyUnavailable` and `CommitOutcomeUnknown` live in `app/ports/errors.py`,
+because they are part of the ports' contract; the rest of that branch lives in `app/infrastructure/errors.py`, which
 no service imports (ADR 0015). Every other class lives in `app/domain/errors.py`.
+
+`CommitOutcomeUnknown` applies only from the moment COMMIT is sent: a lost connection, a timeout or an
+SQLSTATE of class 08, 57 or 58 at that point leaves the change stored or not. An error in an earlier
+statement, `57014` (`statement_timeout`) and a lost connection included, stored nothing and is a plain
+`DependencyUnavailable`; so is a COMMIT refused with class 53. Every use case gets it, because they
+share `SqlTransactions`. A caller must not undo what it did outside the transaction. The client sees
+the same 503; `exc_type` in the log tells them apart.
 
 `InvalidReservationTransition` (raised by `Reservation`) is a `Conflict` with code
 `reservation_not_held`. Any other exception is `internal_error`.
@@ -122,7 +131,7 @@ in the frontend.
 
 | Code | Status | Class | Title | When | Client action |
 | --- | --- | --- | --- | --- | --- |
-| `malformed_request` | 400 | RequestError | Malformed request | Body is not valid JSON, a required header is not parseable, or `Host` is not a trusted host (S-15) | Bug report |
+| `malformed_request` | 400 | RequestError | Malformed request | Body is not valid JSON, a required header is not parseable (a malformed `Idempotency-Key` is 422 `validation_error`), or `Host` is not a trusted host (S-15) | Bug report |
 | `idempotency_key_required` | 400 | RequestError | Idempotency-Key header required | `POST /reservations` without the header | Bug report |
 | `unauthenticated` | 401 | Unauthenticated | Authentication required | Missing, expired or invalid session token, a token without a verified `email` claim, or a `sub` that is empty or longer than 255 characters | Refresh the session, then retry once |
 | `invalid_signature` | 401 | InvalidSignature | Invalid signature | Webhook HMAC mismatch or stale timestamp (S-03) | Gateway only |
@@ -137,13 +146,13 @@ in the frontend.
 | `reservation_already_active` | 409 | Conflict | Active reservation exists | Buyer already holds a `HELD` reservation for the event | Go to checkout |
 | `reservation_not_held` | 409 | Conflict | Reservation is no longer active | Checkout or cancel on `CONFIRMED`, `EXPIRED` or `CANCELLED` | Reload reservation |
 | `reservation_expired` | 409 | Conflict | Reservation expired | Still `HELD` but `now >= expires_at` (before the expiry task runs) | Show expired state |
-| `event_not_on_sale` | 409 | Conflict | Event is not on sale | Not published, before `on_sale_at`, or already started | Show message |
+| `event_not_on_sale` | 409 | Conflict | Event is not on sale | An event buyers can see: before `on_sale_at`, already started, or cancelled. A `DRAFT` answers `unknown_ticket_type` | Show message |
 | `event_not_editable` | 409 | Conflict | Event cannot be changed in its current state | Ticket types created or deleted outside `DRAFT`; `starts_at` or `on_sale_at` after publishing; any change on `CANCELLED` | Show message |
 | `ticket_not_ready` | 409 | Conflict | Ticket is still being generated | Download while `PENDING_PDF` | Keep polling |
 | `payment_not_pending` | 409 | Conflict | Payment already processed | Fake gateway decision on a non-`PENDING` payment | Reload |
 | `ticket_limit_exceeded` | 422 | RuleViolation | Ticket limit exceeded | More than 6 per identity and event, counting `HELD` and `CONFIRMED` reservations | Reduce quantity |
 | `event_not_publishable` | 422 | RuleViolation | Event cannot be published | Not `DRAFT`, no ticket types or past `starts_at`; from iteration 2, a queued event whose identity cutoff has passed (`identity_cutoff_passed`); `errors` lists every reason that applies (`not_draft`, `no_ticket_types`, `starts_at_past`) | Fix the event |
-| `unknown_ticket_type` | 422 | RuleViolation | Unknown ticket type for this event | Item references a ticket type of another event or none | Reload event |
+| `unknown_ticket_type` | 422 | RuleViolation | Unknown ticket type for this event | Item references a ticket type of another event or none; unknown event; `DRAFT` event, with the same body | Reload event |
 | `invalid_upload` | 422 | RuleViolation | Invalid upload | Poster is not a real JPEG or PNG, or exceeds 5 MB (S-07) | Choose another file |
 | `idempotency_key_reused` | 422 | RuleViolation | Idempotency-Key reused with a different request | Same key, different `idempotency_fingerprint` (F1) | New key |
 | `rate_limited` | 429 | RateLimited | Too many requests | GCRA bucket full (S-05) | Wait `retry_after_s` |
@@ -189,10 +198,8 @@ X-Request-ID: 019a4b7e-6c1d-7f3a-9b2e-5d8c4a1f0e77
   "type": "https://ticketlab.dev/errors/stock_unavailable",
   "title": "Not enough tickets available",
   "status": 409,
-  "detail": "Ticket type 019a4b7e-71aa-7c02-8e1f-0b9d3c2a4e10 has 1 ticket left.",
   "code": "stock_unavailable",
-  "request_id": "019a4b7e-6c1d-7f3a-9b2e-5d8c4a1f0e77",
-  "errors": []
+  "request_id": "019a4b7e-6c1d-7f3a-9b2e-5d8c4a1f0e77"
 }
 ```
 
@@ -226,9 +233,11 @@ X-Request-ID: 019a4b7e-6c1d-7f3a-9b2e-5d8c4a1f0e77
 | Any other `Exception` | `internal_error` | `error.unhandled` at ERROR with stack trace (redacted) |
 
 A service may absorb a `DependencyUnavailable` only when its use case has already committed and
-`04-flows.md` says the work is recovered later (publish and the `stock:*` keys, F5). It then calls
-`FailureLog.handled(error)`, which writes the line of the table above exactly once, and answers
-success. `FailureLog` takes only an `InfrastructureError`: it is never a general logger, and an error
+`04-flows.md` says the work is recovered later (publish and the `stock:*` keys, F5; the enqueue
+after a reservation and the Redis release after an expiry, F1). The one exception is releasing Redis
+units after a refused reservation: if that release fails, the refusal is still the answer. The service
+then calls `FailureLog.handled(error)`, which writes the line of the table above exactly once, and answers
+as if it had not happened. `FailureLog` takes only an `InfrastructureError`: it is never a general logger, and an error
 that is raised never goes through it.
 
 The handler never raises. If rendering the problem fails, it returns a minimal static 500 body.
@@ -246,7 +255,7 @@ Ownership failures answer 404, but the service still knows the object exists, so
 | Raised in the task | Result | Logged as |
 | --- | --- | --- |
 | `DomainError`, `AccessError` | Business outcome recorded; task ends normally, no retry | The audit event (`payment.mismatch`, `payment.unknown`, ...) |
-| `retryable=True` (`DependencyUnavailable`, `TransactionAborted`) and the transient driver errors listed per task | `autoretry_for`, `retry_backoff=True`, `retry_jitter=True`, `max_retries` from `05-async.md` | `task.retry_scheduled` at WARNING |
+| `retryable=True` (`DependencyUnavailable`, `TransactionAborted`) and the transient driver errors listed per task | `autoretry_for`, `retry_backoff=True`, `retry_backoff_max=MAX_COUNTDOWN_S`, `retry_jitter=True`, `max_retries` from `05-async.md` | `task.retry_scheduled` at WARNING |
 | Out of retries, or any other exception | Message rejected without requeue → `dlx` → `dead_letter` | `task.failed` at ERROR with stack trace (Celery `task_failure` signal) |
 
 PostgreSQL aborts a transaction with SQLSTATE `40P01` (`deadlock_detected`) or `40001`

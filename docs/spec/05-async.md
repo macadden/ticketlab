@@ -10,7 +10,7 @@ business logic of its own (`10-design.md`).
   `app/infrastructure/celery_config.py`, shared with the producer ("Publishing" below; ADR 0015).
 - Broker: `amqp://ticketlab:...@rabbitmq:5672/ticketlab` (user and vhost `ticketlab`, S-12). Queues are
   durable and messages persistent (Celery's default); RabbitMQ keeps its data in a named volume so a
-  container restart does not lose pending countdowns. Result backend: `redis://redis:6379/1` with
+  container restart does not lose waiting timers. Result backend: `redis://redis:6379/1` with
   `task_ignore_result=True` (no task returns a value anyone reads; results would only fill Redis).
 - Execution model: tasks are synchronous Celery functions that run the shared async services through
   a per-process `asyncio.Runner` created in `worker_process_init` (`02-architecture.md`, ADR 0011).
@@ -38,10 +38,41 @@ business logic of its own (`10-design.md`).
 - A retry is a new message. If RabbitMQ refuses it, Celery rejects the original, which goes to
   `dead_letter` at once, whatever retries were left. Expiry recovers through the sweep;
   `process_payment` has no such recovery yet (open decision in Day 4).
-- RabbitMQ's default consumer acknowledgement timeout is 30 minutes; countdowns stay well below it
-  (the longest is 10 minutes). Never schedule countdowns of hours. Work due at a far date, such as
-  the waiting-room draw at `on_sale_at` (iteration 2), is found by a Beat task that polls for it
-  (`draw_due_queues`), never by a countdown set at publication.
+- RabbitMQ's default consumer acknowledgement timeout is 30 minutes; no message waits in a worker for
+  anything near it ("Waiting" below). Work due at a far date, such as the waiting-room draw at
+  `on_sale_at` (iteration 2), is found by a Beat task that polls for it (`draw_due_queues`).
+- The worker has no socket timeouts, so under a RabbitMQ memory or disk alarm a publish of its own (a
+  retry, a heartbeat) waits until the alarm ends. Measured for 51 s: the whole worker stops, then
+  everything resumes and nothing reaches `dead_letter`. With short timeouts instead, the retry fails
+  and its task goes to `dead_letter` with retries left. An alarm longer than the 30-minute timeout
+  only means redelivery. An early `expire_reservation` sends itself again through the dispatcher, whose
+  1 s timeouts do apply: that attempt fails, and Celery's retry of it waits like any other. Revisit on Day 4 for `process_payment`.
+
+## Waiting
+
+No message on a work queue carries a countdown or ETA, or waits between retries, for more than **16 s**
+(`MAX_COUNTDOWN_S`). A worker keeps such a message unacknowledged until it is due, and with
+`worker_prefetch_multiplier=1` it holds only as many messages as it has processes. Celery used to raise
+that limit for each waiting message, but RabbitMQ 4 denies the global QoS this needs, so every wait
+takes a process out of service: four 10-minute timers would stop `default`. 16 s is the longest wait the
+tasks below need (the fifth exponential retry). Every retrying task sets `retry_backoff=True` and
+`retry_backoff_max=MAX_COUNTDOWN_S`: Celery's defaults are 600 s, and 180 s for a retry without backoff
+or a manual `self.retry()`. `tests/unit/test_long_waits.py` checks every dispatcher method and every
+task's retries.
+
+Longer waits happen in RabbitMQ, in queues no worker consumes and that are not in `task_queues`
+(ADR 0016). Their messages carry no countdown, ETA or `expiration`:
+
+| Queue | TTL (`x-message-ttl`) | Delay it takes | Then |
+| --- | --- | --- | --- |
+| `expiry_wait` | 601 s: a full hold plus 1 s | more than 570 s | dead-lettered to `default` |
+| `expiry_tick` | 30 s | up to 570 s | dead-lettered to `default`; an early task goes round again |
+| none | – | 0 or less | published to `default` |
+
+RabbitMQ only expires messages at the head of a queue, so each queue has a single TTL and nothing waits
+behind a longer timer. With a healthy broker and worker, a full hold expires about 1 s late and one
+that ends when its event starts up to about 31 s late. Dead-lettering uses no publisher confirms, so a
+timer can be lost; `sweep_expired_reservations` is the recovery (Day 3C).
 
 ## Queues and workers
 
@@ -58,9 +89,10 @@ queue separation, not the process count, is what keeps payments flowing.
 
 Every queue is declared with `x-dead-letter-exchange=dlx`. Messages rejected after the last retry
 land in queue `dead_letter`, bound to the fanout exchange `dlx`, for inspection in the management UI
-(15672). Every worker declares the three queues, `dlx` and `dead_letter` each time it connects, before
-it consumes (`app/worker/topology.py`), whatever queue it serves: without `dead_letter`, RabbitMQ
-would silently drop rejected messages. The producer declares only the queue it publishes to.
+(15672). Every worker declares the three queues, the two wait queues, `dlx` and `dead_letter` each time it
+connects, before it consumes (`app/worker/topology.py`), whatever queue it serves: without `dead_letter`, RabbitMQ
+would silently drop rejected messages. The producer declares the queue it publishes to and
+`default`, where the wait queues send their messages, once per connection.
 `task_create_missing_queues=False` makes a misspelt queue an error.
 
 RabbitMQ refuses to redeclare a queue with other arguments (406 `PRECONDITION_FAILED`, and the worker
@@ -90,7 +122,7 @@ recovers by itself without a failed request (`tests/integration/test_redis_recov
 
 | Task | Queue | Trigger | Retries | Idempotency guard |
 | --- | --- | --- | --- | --- |
-| `expire_reservation(reservation_id)` | default | countdown until `expires_at` after reserving; `sweep_expired_reservations` | 3, exponential | Acts only if status is `HELD` and `expires_at <= now`; `HELD` but early → re-enqueue with the remaining seconds |
+| `expire_reservation(reservation_id)` | default | After reserving, once `expires_at` arrives ("Waiting" above); `sweep_expired_reservations` | 3, exponential | Acts only if status is `HELD` and `expires_at <= now`; `HELD` but early → send again with the time left |
 | `sweep_expired_reservations()` | default | Beat, every 60 s | none (next run retries) | Only enqueues `expire_reservation` for `HELD` rows with `expires_at < now - 30 s` (limit 500 per run) |
 | `process_payment(provider_ref, status, amount_cents, currency, payment_fingerprint)` | payments | Webhook | 5, exponential | Payment terminal status; advisory lock per (event, fingerprint), then row locks payment → reservation, with every state condition re-checked under them (F2) |
 | `generate_ticket_pdf(ticket_id)` | tickets | Reservation confirmed | 3 | Only if `PENDING_PDF`; deterministic S3 key |
@@ -113,8 +145,8 @@ contains no business logic and calls no service.
 its isolation level and its lock order are in F8 (`04-flows.md`) and below.
 
 `expire_reservation` sets `EXPIRED`, decrements `ticket_types.held` and writes outbox
-`ReservationExpired` in one transaction; after commit it releases the Redis stock and increments
-`abandon:{event_id}:{identity_hash}` (S-23), all only when the guard passes. A buyer cancellation
+`ReservationExpired` in one transaction; after commit it releases the Redis stock and, from Day 3C,
+increments `abandon:{event_id}:{identity_hash}` (S-23), all only when the guard passes. A buyer cancellation
 (`DELETE /reservations/{id}`) does the same releases and the same increment (F1 in `04-flows.md`).
 
 Locks are always taken in the same order to avoid deadlocks: payment → reservation → (iteration 2)
@@ -160,7 +192,10 @@ No pair waits on the other in opposite orders. A reservation waits for another t
 reservation row only in step 7.2, when it holds nothing but its identity advisory lock, which
 expiry, cancellation and payment never take. Once past step 7.2 it holds ticket types but waits
 for no reservation row: the buyer has no `HELD` reservation left for the unique index to wait on,
-and the advisory lock keeps a second reservation of the same buyer out. Expiry, cancellation and
+and the advisory lock keeps a second reservation of the same buyer out. (The same key sent for two
+events is the one case where the insert waits: for the other transaction's entry in
+`uq_reservations_buyer_idempotency_key`. The other one is past its own ticket types, of another event,
+and waits for nothing, so there is no cycle.) Expiry, cancellation and
 payment may then wait for its ticket types, which it releases at commit. Reservations of
 different buyers lock ticket types in the same order, and the waiting-room transactions below
 never lock reservations or ticket types.
@@ -230,4 +265,6 @@ lock (F1), so it cannot drift or expire early.
 Input: `KEYS = stock keys`, `ARGV = quantities` in the same order. For each key, if
 `GET key` is nil return `{-1, index}` (cold key); if lower than its quantity return `{0, index}`
 (short). If all pass, `DECRBY` each and return `{1}`. The mirrored `release_stock` script does
-`INCRBY` for each key.
+`INCRBY` for each key that exists: a missing counter is skipped, because one created with only the
+released units would hide the rest of the stock until `reconcile_stock`. The next reservation loads it
+from PostgreSQL. Neither script is ever repeated after an unknown outcome.
