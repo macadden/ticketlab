@@ -180,9 +180,14 @@ Additional rules:
    dependency chain (`06-api.md`)
    binds `actor_id` (`users.id`) and `actor_type` once the caller is resolved or provisioned (F0).
    The `checkin` Lambda binds `actor_id` from the `staff_id` of the `door_access` item.
-3. Celery: a `before_task_publish` handler copies `correlation_id` into the message headers (never
-   into task arguments, which stay IDs only); `task_prerun` binds it together with `task_name`,
-   `task_id` and `attempt`; `task_postrun` clears the context.
+3. Celery: `CeleryTaskDispatcher` writes the header `ticketlab_correlation_id` with the bound
+   `correlation_id`, or the `request_id` when there is none (never in task arguments, which stay IDs
+   only). It is not called `correlation_id` because Celery hides a header with that name behind its
+   own task id; ours survives retries (ADR 0015). `task_prerun` clears the context and binds it as
+   `correlation_id`, or a new id when the header is missing or not a UUID, together with `task_name`,
+   `task_id`, `queue`, `attempt` (1 on the first run) and `max_retries`; `task_postrun` clears the
+   context. When a retry cannot be published, Celery reports the failure from its main process
+   without the request: that `task.failed` carries only `task_name` and `task_id`.
 4. Outbox: `outbox_events.correlation_id` is written in the same transaction as the state change;
    `relay_outbox` copies it into the EventBridge `Detail` (`03-domain.md`). Lambdas bind it from the
    event; `checkin` uses the API Gateway `requestContext.requestId`.
@@ -221,7 +226,7 @@ WARNING keeps its meaning.
 | `event.created`, `event.updated`, `ticket_type.created`, `ticket_type.deleted` | INFO | success | CU-02 |
 | `event.change_rejected` | INFO | failure | An edit, or a ticket type created or deleted, that the event's status does not allow (`event_not_editable`); `reason` `schedule_locked`, `ticket_types_locked` or `event_cancelled` |
 | `event.published` | INFO | success | CU-04 |
-| `event.publish_rejected` | INFO | failure | Not `DRAFT`, no ticket types or past `starts_at`; `reason` |
+| `event.publish_rejected` | INFO | failure | Not `DRAFT`, no ticket types or past `starts_at`; `reason` is the first that applies of `not_draft`, `no_ticket_types`, `starts_at_past` |
 | `poster.upload_requested` | INFO | success | Presigned POST issued (never the policy) |
 | `poster.stored` (sec `upload_stored`) | INFO | success | Magic bytes valid |
 | `poster.rejected` (sec `upload_validation`) | WARNING | failure | Not JPEG or PNG, or too large; object deleted (S-07) |
@@ -322,7 +327,9 @@ WARNING keeps its meaning.
   `echo=True` is forbidden); `botocore`, `boto3`, `urllib3`, `httpx`, `httpcore`, `kombu` WARNING
   (their DEBUG and INFO lines can contain signed URLs or headers); `celery` INFO, except
   `celery.app.trace` WARNING (its INFO line prints the task's return value; TicketLab logs
-  `task.succeeded` itself).
+  `task.succeeded` itself). A filter on `celery.app.trace` drops Celery's own ERROR record of a
+  failed task (recognised by its `data`), because `task.failed` already reports it; every other
+  record of that logger is kept.
 - `filter_allowed_keys` keeps only keys from the schema above and the per-event fields declared in
   `app/infrastructure/logging/events.py` (`adapter_family`; `fields`, `types`; `count`; `attempts`;
   `ticket_type_id`, `delta`; as listed in the catalogue rows). An unknown key is dropped; with
@@ -353,11 +360,12 @@ WARNING keeps its meaning.
 - Log once, where the outcome is decided: either handle and log, or raise. Never log and re-raise.
   `log.exception` appears only in the last-resort handlers: the API (`RequestContextMiddleware`,
   which answers the 500 with `request_id` only), Celery `worker_process_init` (the process then
-  exits with 78), Celery `task_failure` (with the first real task, Day 3) and the Lambda wrapper.
+  exits with 78), Celery `task_failure` (`task.failed`, `app/worker/task_logging.py`) and the Lambda wrapper.
   A handled `TicketLabError` is logged once by `log_handled_error`, from its class attributes
   (`log_event`, `log_level`, `code`, `log_context`) and without a stack trace, except the classes
   that mean a bug (`log_stack`). In the API, an error whose `log_event` is an `AuditAction` is
-  recorded through `AuditTrail` instead, never both.
+  recorded through `AuditTrail` instead, never both. A dependency failure that a service absorbs
+  goes through the `FailureLog` port, which calls the same `log_handled_error` (`15-errors.md`).
 - Logging must never break a request: a failing processor falls back to a minimal line
   (`timestamp`, `level`, `event`, `request_id`) and never raises into application code. Only
   `log_strict=True` (tests) lets the failure surface.
@@ -471,7 +479,8 @@ Logging is tested like any other behaviour. Tests live in `backend/tests/logging
 | `test_sql_parameters.py` | A database error logged with its stack trace never shows the bound values (`hide_parameters=True` on both engines) nor PostgreSQL's `DETAIL` text, which quotes the row (`Redact`) |
 | `test_ip_hash.py` | `ip_hash` from the socket peer locally (never `X-Forwarded-For`) and from `CloudFront-Viewer-Address` in `aws` (IPv4, IPv6 with and without brackets as its /64, IPv4-mapped); no `ip_hash` when the origin check failed |
 | `test_log_injection.py` | A `User-Agent` with CR, LF, NUL, NEL and ANSI escapes produces one line with the characters escaped, for both renderers; `U+2028`/`U+2029` are escaped; long values and stack traces are capped |
-| `test_correlation.py` | A reservation request's `request_id` appears as `correlation_id` in the `expire_reservation` task log and in the outbox row (Day 3, with the first real task and the outbox) |
+| `test_correlation.py` | A reservation request's `request_id` appears as `correlation_id` in the `expire_reservation` task log and in the outbox row (Day 3B, with the first real task) |
+| `test_task_logging.py` | Task context bound before and cleared after each task; a missing or foreign correlation id is replaced; `task.retry_scheduled` and `task.failed` with their fields; only Celery's duplicate of the task failure is dropped. `tests/integration/test_dead_letter.py` checks the same on a real worker: one retry, exactly one ERROR line, one `correlation_id` |
 | `test_levels.py` | A 404 logs no WARNING or ERROR; a forced exception logs exactly one `error.unhandled` at ERROR and answers the 500 with `request_id` only; a handled `DependencyUnavailable` logs once without a stack trace; a failing processor falls back to the minimal line |
 | `test_startup.py` | Invalid settings log one `config.invalid` line (names and types, no values) and exit 78; `AwsInfrastructure` refuses `DEBUG`, `console` and `log_strict` |
 | `test_fail_closed.py` | `configure_logging` and the Celery main process refuse unsafe aws logging; an aws API in console format still writes `config.invalid` as JSON; a crash while configuring logging exits 78; a worker child exits even if its error log call raises; `log_context` cannot override `outcome` or `error_code`; `celery.app.trace` is at WARNING and `logging.raiseExceptions` is off |

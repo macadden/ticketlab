@@ -50,6 +50,44 @@ If another local service already uses one (for example a system-wide PostgreSQL 
 `infra/.env`; containers still talk to each other on the default ports.
 Redis and the AMQP port are reachable only inside the Docker network (S-12).
 
+### Replacing a queue
+
+RabbitMQ never changes the arguments or type of an existing queue: a worker that declares it
+differently exits with 406 `PRECONDITION_FAILED`. The queue has to be deleted first, which loses its
+messages. Needed once after Day 3A, because the old `default` queue has no dead-letter exchange. Run
+each step from the repository root, in the same zsh or bash, and go on only when it succeeds. Every
+step can be repeated.
+
+1. Stop what uses the queue and start RabbitMQ alone:
+
+   ```sh
+   C=(docker compose -f infra/compose.local.yml)
+   "${C[@]}" stop api worker-default && "${C[@]}" up --detach --wait rabbitmq
+   ```
+
+2. Look at the queues:
+
+   ```sh
+   "${C[@]}" exec rabbitmq rabbitmqctl list_queues --vhost ticketlab name arguments messages
+   ```
+
+3. Delete the old one:
+
+   ```sh
+   "${C[@]}" exec rabbitmq rabbitmqctl delete_queue --vhost ticketlab default --if-empty
+   ```
+
+   "No such queue was found" means there is nothing to delete: go on. "Not empty" means it holds
+   messages; right after Day 3A they can only be `noop` ones. If they can be lost, empty it and
+   repeat this step:
+
+   ```sh
+   "${C[@]}" exec rabbitmq rabbitmqctl purge_queue --vhost ticketlab default
+   ```
+
+4. Only after the delete succeeded, `make up`. Repeat step 2: it now shows `default`, `payments` and
+   `tickets` with `x-dead-letter-exchange`, plus `dead_letter`.
+
 The roles are created only on an empty volume. After changing the database passwords in
 `infra/.env`, the existing roles keep their old passwords until the volume is recreated, which
 deletes all local data: do that deliberately, never as a routine step.

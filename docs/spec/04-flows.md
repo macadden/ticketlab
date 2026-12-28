@@ -274,9 +274,16 @@ Camera access requires a secure context: HTTPS (the CloudFront domain) or `local
 ## F5 · Publish and search (CU-04, CU-05)
 
 1. `POST /api/v1/events/{id}/publish`: event must be `DRAFT`, owned by the caller, have at least one
-   ticket type and a future `starts_at`. Set `PUBLISHED`, increment `version`, write outbox
-   `EventPublished` with the full search document; after commit, initialise `stock:*` keys with
-   `SET` (and invalidate `cache:event:{id}`). Every later change to a published event (PATCH of the
+   ticket type and a future `starts_at`. The transaction locks the event row `FOR UPDATE`, as every
+   edit and ticket type change does, so the ticket types it announces are the ones that exist. Set
+   `PUBLISHED`, increment `version`, write outbox `EventPublished` with the full search document.
+   A refusal answers 422 `event_not_publishable` listing every reason that applies (`not_draft`,
+   `no_ticket_types`, `starts_at_past`); the log carries the first one.
+   After commit, initialise the `stock:*` keys with `SET NX`: a reservation may already have loaded
+   and decremented a key, which plain `SET` would overwrite. If Redis fails at this point the event
+   is published all the same: the service reports the failure through `FailureLog`, answers 200, and
+   the first reservation loads the missing key (F1 step 6). From Day 5, when the cache exists, publish
+   also deletes `cache:event:{id}`. Every later change to a published event (PATCH of the
    editable fields, poster confirmation) increments `version` and writes `EventUpdated`.
    The index `events` is created with an explicit mapping (`lambdas/search_indexer/mapping.json`:
    `title` and `description` as `text`, `city` as `keyword` on a lower-cased normaliser, `starts_at`

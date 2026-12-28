@@ -61,7 +61,7 @@ Spec: `docs/spec/02-architecture.md`, `03-domain.md`, `04-flows.md`, `05-async.m
 ## Database
 
 - One async service layer for both processes (`02-architecture.md` "Execution model", ADR 0011). API: async engine (asyncpg), one session per request, `async with session.begin()` around each use case. Workers: a per-process `asyncio.Runner` created in `worker_process_init`, holding its own async engine, Redis client and adapters; each task body is `runner.run(service.execute(...))`. Never `asyncio.run()` per task, never an engine at import time, no psycopg. Alembic uses the async `env.py` on asyncpg.
-- Port methods that do I/O are `async def`. Adapters over blocking SDKs (boto3, the local Lambda runner) wrap each call in `asyncio.to_thread`; nothing blocking runs on the event loop.
+- Port methods that do I/O are `async def`. Adapters over blocking SDKs (boto3, the local Lambda runner) wrap each call in `asyncio.to_thread`; nothing blocking runs on the event loop. `CeleryTaskDispatcher` uses its own threads instead (ADR 0015).
 - Capacity changes use one conditional `UPDATE ticket_types SET held = held + :q WHERE ... AND sold + held + :q <= capacity` per item, always in `ticket_type_id` order, and rely on the `sold + held <= capacity` CHECK as the last barrier.
 - Purchase limits (per identity in F1, per payment fingerprint in F2) are computed in PostgreSQL inside the transaction after `pg_advisory_xact_lock(hashtextextended(<scope key>, 0))`; never with a Redis counter. Row locks follow the order payment → reservation → ticket types (`05-async.md`).
 - Connect as `ticketlab_app` (DML only) with `sslmode=verify-full`; Alembic runs as `ticketlab_migrator`.
@@ -69,6 +69,7 @@ Spec: `docs/spec/02-architecture.md`, `03-domain.md`, `04-flows.md`, `05-async.m
 
 ## Celery
 
+- Services enqueue only through the `TaskDispatcher` port, after commit. Queues, routes and settings live in `app/infrastructure/celery_config.py` (ADR 0015).
 - Tasks live in `app/worker/tasks/`, take IDs (never ORM objects or personal data), run one service through the process's `asyncio.Runner` and contain no business logic (Command). They are routed by name to `default`, `payments` or `tickets` as listed in `05-async.md`. Run exactly one Beat process.
 - Global config: `task_acks_late=True`, `task_reject_on_worker_lost=True`, `task_acks_on_failure_or_timeout=False` (final failures reach `dead_letter`), `worker_prefetch_multiplier=1`, `worker_hijack_root_logger=False`, `task_ignore_result=True`, JSON serializer only.
 - Retries: `autoretry_for` only on transient errors, exponential backoff, max retries as specified; exhausted tasks end in the dead-letter queue.

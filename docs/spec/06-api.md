@@ -19,7 +19,7 @@ are generated from.
 | `DELETE /api/v1/events/{id}/ticket-types/{ticket_type_id}` | organizer (owner) | CU-02 | Only while `DRAFT`; 204 |
 | `POST /api/v1/events/{id}/poster-upload` | organizer (owner) | CU-03 | Presigned POST, see F7 |
 | `POST /api/v1/events/{id}/poster-confirm` | organizer (owner) | CU-03 | Magic-byte validation, see F7 |
-| `POST /api/v1/events/{id}/publish` | organizer (owner) | CU-04 | From iteration 2, a queued event whose identity cutoff has passed answers 422 `event_not_publishable` with reason `identity_cutoff_passed` |
+| `POST /api/v1/events/{id}/publish` | organizer (owner) | CU-04 | No body; 200 with the same representation as `GET /organizer/events/{id}`; 422 `event_not_publishable` with every reason that applies in `errors` (`not_draft`, `no_ticket_types`, `starts_at_past`); see F5. From iteration 2, a queued event whose identity cutoff has passed answers 422 `event_not_publishable` with reason `identity_cutoff_passed` |
 | `GET /api/v1/events/search?q=&city=&from=&to=&page=` | public | CU-05 | `q` ≤ 100 chars, `page` ≤ 50, page size 20 |
 | `GET /api/v1/events/{id}` | public | CU-05 | Published events only; availability per ticket type; cached. From iteration 2, queued events also expose `queue_enabled`, `on_sale_at` and `identity_cutoff_at` |
 | `GET /api/v1/organizer/events` | organizer | CU-02 | Own events, any status, paginated |

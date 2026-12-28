@@ -12,7 +12,8 @@ Integration Patterns* (2003); Evans, *Domain-Driven Design* (2003); Richardson, 
 ## Dependency rule
 
 `app/domain` imports nothing from the project or third parties except the standard library.
-`app/services` imports `domain` and `ports` only. Adapters, routers, Celery tasks and infrastructure
+`app/services` imports `domain` and `ports` only. The exceptions a port method may raise belong to its
+contract and live in `app/ports/errors.py`, so a service can catch them (ADR 0015). Adapters, routers, Celery tasks and infrastructure
 depend inwards. Lambdas never import `backend/` code.
 
 ## Patterns in use
@@ -38,6 +39,7 @@ depend inwards. Lambdas never import `backend/` code.
 | Anti-bot checks on queue and reservation | Chain of Responsibility (extended) | MVP adds `AbandonmentGuard`; iteration 2, for queued events only, runs `IdentityLevelGuard → IdentityCutoffGuard → AdmissionGuard → AbandonmentGuard → RiskGuard (→ HumanChallenge)`; chain built per route by a factory (`12-bot-defense.md`) |
 | Risk scoring and human verification (iteration 2) | Strategy + Adapter | `RiskPolicy` (`DefaultRiskPolicy`, `StrictOnSaleRiskPolicy`); `HumanVerifier` port with `TurnstileVerifier` (aws) and `AlwaysPassVerifier` (local only) |
 | Capacity | Atomic conditional update | `UPDATE ... SET held = held + :q WHERE id = :id AND sold + held + :q <= capacity` |
+| Enqueueing tasks from services | Adapter (Gateway) | `TaskDispatcher` port with one method per task; the Celery adapter only publishes and never imports `app.worker` (ADR 0015) |
 
 ## Patterns rejected
 

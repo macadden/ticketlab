@@ -6,7 +6,8 @@ business logic of its own (`10-design.md`).
 
 ## Celery application
 
-- App: `app/worker/celery_app.py`, name `ticketlab`.
+- App: `app/worker/celery_app.py`, name `ticketlab`. Queues, routing and every setting below live in
+  `app/infrastructure/celery_config.py`, shared with the producer ("Publishing" below; ADR 0015).
 - Broker: `amqp://ticketlab:...@rabbitmq:5672/ticketlab` (user and vhost `ticketlab`, S-12). Queues are
   durable and messages persistent (Celery's default); RabbitMQ keeps its data in a named volume so a
   container restart does not lose pending countdowns. Result backend: `redis://redis:6379/1` with
@@ -28,7 +29,15 @@ business logic of its own (`10-design.md`).
   durable.
 - Celery acknowledges failed late-ack tasks by default; `task_acks_on_failure_or_timeout=False` makes a
   final failure reject the message without requeue so it reaches `dead_letter`. An integration test
-  asserts that a task failing after its last retry lands in `dead_letter`.
+  asserts that a task failing after its last retry lands in `dead_letter`. The setting is deprecated
+  for Celery 6.0 and removed in 7.0; `task_acks_on_failure` and `task_acks_on_timeout` replace it.
+- Two failures do not reach `dead_letter`, and their message is requeued without limit: a task over
+  a hard time limit, so no task sets one until this is decided; and a task whose process dies
+  (`task_reject_on_worker_lost=True`), which also logs no `task.failed`. A task that kills its
+  worker every time therefore loops forever: open decision in Day 4 (`09-roadmap.md`).
+- A retry is a new message. If RabbitMQ refuses it, Celery rejects the original, which goes to
+  `dead_letter` at once, whatever retries were left. Expiry recovers through the sweep;
+  `process_payment` has no such recovery yet (open decision in Day 4).
 - RabbitMQ's default consumer acknowledgement timeout is 30 minutes; countdowns stay well below it
   (the longest is 10 minutes). Never schedule countdowns of hours. Work due at a far date, such as
   the waiting-room draw at `on_sale_at` (iteration 2), is found by a Beat task that polls for it
@@ -48,7 +57,34 @@ In AWS everything shares one 2 GB instance with the API, RabbitMQ and Redis, so 
 queue separation, not the process count, is what keeps payments flowing.
 
 Every queue is declared with `x-dead-letter-exchange=dlx`. Messages rejected after the last retry
-land in queue `dead_letter`, bound to exchange `dlx`, for inspection in the management UI (15672).
+land in queue `dead_letter`, bound to the fanout exchange `dlx`, for inspection in the management UI
+(15672). Every worker declares the three queues, `dlx` and `dead_letter` each time it connects, before
+it consumes (`app/worker/topology.py`), whatever queue it serves: without `dead_letter`, RabbitMQ
+would silently drop rejected messages. The producer declares only the queue it publishes to.
+`task_create_missing_queues=False` makes a misspelt queue an error.
+
+RabbitMQ refuses to redeclare a queue with other arguments (406 `PRECONDITION_FAILED`, and the worker
+exits), so changing them means deleting the queue first; the steps are in `infra/README.md`.
+
+## Publishing
+
+Services enqueue through the `TaskDispatcher` port, after commit, never through Celery (ADR 0015).
+`CeleryTaskDispatcher` publishes with a producer-only app: no result backend, never the current app.
+
+- Publisher confirms, plus `mandatory=True`, which turns a missing queue into an error.
+- One immediate retry, because the first publish after a broker restart finds a dead connection.
+- 1 s timeouts to connect, to confirm and on the socket, and 5 s for the whole publish, on 4 threads
+  of its own. Under a RabbitMQ memory or disk alarm a publish fails within that limit.
+- Any failure raises `DependencyUnavailable`. A timeout is an unknown outcome: the message may still
+  be delivered, and be delivered twice after a retry, which idempotent tasks tolerate.
+
+## Redis client
+
+The one Redis client per process never retries (`Retry(NoBackoff(), 0)`). A connection error is an
+unknown outcome, and repeating a decrement that Redis already applied would take the stock twice;
+the client's default retries also took 3 to 5 s to answer 503 with Redis down. Connections opened
+before a Redis restart are detected as closed when taken from the pool and reopened, so the API
+recovers by itself without a failed request (`tests/integration/test_redis_recovery.py`).
 
 ## Tasks
 
@@ -156,7 +192,7 @@ published events, using a short Redis lock `lock:reconcile` to avoid overlapping
 
 | Key | Type | TTL | Use |
 | --- | --- | --- | --- |
-| `stock:{ticket_type_id}` | int | none | Available units; changed only by Lua scripts, `reconcile_stock` and publish |
+| `stock:{ticket_type_id}` | int | none | Available units; changed only by Lua scripts, `reconcile_stock` and publish (`SET NX`: never overwrites a loaded key) |
 | `rl:id:{identity_hash}:{policy}` | GCRA state | at most the bucket period | Rate limit per identity (Lua GCRA); `policy` is a row of the `06-api.md` rate limit table, shared by its routes |
 | `rl:ip:{ip_hash}:{policy}` | GCRA state | at most the bucket period | Independent bucket per client IP, or per /64 for IPv6 (keyed hash only, never the raw IP) from `CloudFront-Viewer-Address` |
 | `wr:{event_id}:queue` | sorted set | until event end | Cache of the waiting room, one member per identity (S-21, S-30): a drawn entry scores its `position`, a late entry `10**12` + microseconds from `on_sale_at` to `joined_at`; written only with `ZADD GT` and rebuilt from `queue_entries` (F8) |
@@ -164,7 +200,7 @@ published events, using a short Redis lock `lock:reconcile` to avoid overlapping
 | `lock:wr:{event_id}:load` | string | 30 s (`SET NX EX 30`) | One cache load at a time; the expiry frees the queue if a loader crashes (iteration 2) |
 | `abandon:{event_id}:{identity_hash}` | int | 30 min, reset on every increment (`INCR` then `EXPIRE 1800`) | Expired or cancelled reservations; ≥ 2 blocks reserving (S-23) |
 | `risk:ja4ip:{sha256}` | HyperLogLog | 10 min | Distinct identities per JA4 + client network (S-24; `14-logging.md`, "Client network") |
-| `cache:event:{id}` | JSON | 60 s | Event detail; deleted on edit or publish |
+| `cache:event:{id}` | JSON | 60 s | Event detail; deleted on edit or publish (from Day 5, with the cache) |
 | `cache:search:{sha1(query)}` | JSON | 60 s | Search results |
 | `lock:reconcile` | string | 60 s | Mutual exclusion for `reconcile_stock` |
 | `celery-task-meta-*` | Celery | 1 day | Result backend |

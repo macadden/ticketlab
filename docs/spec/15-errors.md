@@ -106,6 +106,10 @@ TicketLabError
     └── ConfigurationError       —     raised at startup; config.invalid at CRITICAL, exit 78
 ```
 
+`InfrastructureError` and `DependencyUnavailable` live in `app/ports/errors.py`, because the second is
+part of every port's contract; the rest of that branch lives in `app/infrastructure/errors.py`, which
+no service imports (ADR 0015). Every other class lives in `app/domain/errors.py`.
+
 `InvalidReservationTransition` (raised by `Reservation`) is a `Conflict` with code
 `reservation_not_held`. Any other exception is `internal_error`.
 
@@ -138,7 +142,7 @@ in the frontend.
 | `ticket_not_ready` | 409 | Conflict | Ticket is still being generated | Download while `PENDING_PDF` | Keep polling |
 | `payment_not_pending` | 409 | Conflict | Payment already processed | Fake gateway decision on a non-`PENDING` payment | Reload |
 | `ticket_limit_exceeded` | 422 | RuleViolation | Ticket limit exceeded | More than 6 per identity and event, counting `HELD` and `CONFIRMED` reservations | Reduce quantity |
-| `event_not_publishable` | 422 | RuleViolation | Event cannot be published | Not `DRAFT`, no ticket types or past `starts_at`; from iteration 2, a queued event whose identity cutoff has passed (`identity_cutoff_passed`); `errors` lists reason codes | Fix the event |
+| `event_not_publishable` | 422 | RuleViolation | Event cannot be published | Not `DRAFT`, no ticket types or past `starts_at`; from iteration 2, a queued event whose identity cutoff has passed (`identity_cutoff_passed`); `errors` lists every reason that applies (`not_draft`, `no_ticket_types`, `starts_at_past`) | Fix the event |
 | `unknown_ticket_type` | 422 | RuleViolation | Unknown ticket type for this event | Item references a ticket type of another event or none | Reload event |
 | `invalid_upload` | 422 | RuleViolation | Invalid upload | Poster is not a real JPEG or PNG, or exceeds 5 MB (S-07) | Choose another file |
 | `idempotency_key_reused` | 422 | RuleViolation | Idempotency-Key reused with a different request | Same key, different `idempotency_fingerprint` (F1) | New key |
@@ -221,6 +225,12 @@ X-Request-ID: 019a4b7e-6c1d-7f3a-9b2e-5d8c4a1f0e77
 | `TransactionAborted` | `internal_error`, never retried by the API | `error.unhandled` at ERROR with stack trace (redacted) |
 | Any other `Exception` | `internal_error` | `error.unhandled` at ERROR with stack trace (redacted) |
 
+A service may absorb a `DependencyUnavailable` only when its use case has already committed and
+`04-flows.md` says the work is recovered later (publish and the `stock:*` keys, F5). It then calls
+`FailureLog.handled(error)`, which writes the line of the table above exactly once, and answers
+success. `FailureLog` takes only an `InfrastructureError`: it is never a general logger, and an error
+that is raised never goes through it.
+
 The handler never raises. If rendering the problem fails, it returns a minimal static 500 body.
 Exceptions raised in a middleware never reach FastAPI's handlers, so middlewares record and render
 through the same shared function (`error_response`). `BodyGuardMiddleware` answers 413 and 415
@@ -251,7 +261,9 @@ cycles, so a deadlock in a request handler means a bug, and it must surface as 5
 
 Celery acknowledges failed `acks_late` tasks by default, which would bypass the dead-letter exchange.
 `task_acks_on_failure_or_timeout=False` makes a failed task's message be rejected instead, so it
-reaches `dead_letter` (`05-async.md`); a scenario-style integration test asserts it.
+reaches `dead_letter` (`05-async.md`); `tests/integration/test_dead_letter.py` asserts it. Celery
+checks that a task's exception survives pickling and otherwise replaces it with a wrapper, so every
+`TicketLabError` can be pickled; `exc_type` names the original class either way.
 
 ## Lambdas
 

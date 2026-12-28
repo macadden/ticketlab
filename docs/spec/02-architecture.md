@@ -78,7 +78,9 @@ runtime, so an `aws` process never loads `app.adapters.local`). Patterns and SOL
 Every port method that does I/O is `async def`. Services are async and are shared by the API and the
 Celery workers (see "Execution model" below). Adapters built on blocking SDKs (boto3, the local
 publisher that calls Lambda modules) run the blocking call in a worker thread with
-`asyncio.to_thread`, never directly on the event loop. OpenSearch uses the async client of
+`asyncio.to_thread`, never directly on the event loop. The one exception is `CeleryTaskDispatcher`,
+which uses its own 4 threads so that publishes stuck on a blocked broker never fill the shared
+executor (ADR 0015). OpenSearch uses the async client of
 `opensearch-py` (SigV4 with `AWSV4SignerAsyncAuth` in `aws`).
 
 | Port | Responsibility | Local adapter | AWS adapter |
@@ -92,9 +94,15 @@ publisher that calls Lambda modules) run the blocking call in a worker thread wi
 | `TokenVerifier` | Verify session JWTs and return a `Principal` (`issuer`, `subject`, `email`, `email_verified`, `groups`) | `DevTokenVerifier` (HS256, `iss = urn:ticketlab:dev`) | `CognitoTokenVerifier` (RS256, JWKS) |
 | `TicketSigner` | Sign QR tokens | Ed25519 key from `.env` | Ed25519 key from Secrets Manager |
 | Persistence: `Transactions`, `UnitOfWork`, `UserRepository`, `EventRepository`, `Outbox` (`app/ports/persistence.py`) | One transaction per use case and the repositories inside it | SQLAlchemy on PostgreSQL (`app/infrastructure/db/unit_of_work.py`) | The same classes on RDS |
+| `TaskDispatcher` | Enqueue a task after commit, one typed method per task (`expire_reservation(reservation_id, *, delay)`); raises `DependencyUnavailable` (ADR 0015) | `CeleryTaskDispatcher` (RabbitMQ) | Same class |
+| `StockCounter` | The `stock:*` counters; `initialise(available)` sets only the missing ones | `RedisStockCounter` | Same class |
+| `FailureLog` | Report a dependency failure that a service absorbs (`handled(error)`); never a general logger (ADR 0015, `15-errors.md`) | `StructlogFailureLog` | Same class |
 | `PaymentGateway` | Start a payment, return redirect URL | Fake gateway router | Same fake gateway |
 | `IdentityVerifier` (iteration 2) | `start_verification(user_id, dni) -> VerificationSession` (`{verification_id, redirect_url}`); the result arrives through the signed identity webhook (F9) | `FakeIdentityVerifier` (`/fake-kyc` router, only with `fake_kyc_enabled`) | Same fake provider; a real provider adapter is future work |
 | `AuditTrail` | Record audit events (`14-logging.md`) | `StructlogAuditTrail` (stdout) | `StructlogAuditTrail` (stdout → CloudWatch through `awslogs`) |
+
+`app/ports/errors.py` holds the exceptions that are part of these contracts: `DependencyUnavailable`,
+which any port method that does I/O may raise, and its base `InfrastructureError` (ADR 0015).
 
 ## Local execution of the Lambda handlers
 

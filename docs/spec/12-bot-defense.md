@@ -9,8 +9,8 @@ in `11-security.md`.
 | Control | Delivered in | Reason |
 | --- | --- | --- |
 | S-22 One identity per person; limits per identity and payment method | MVP (Days 2, 3, 4, 8) | The control against multiple accounts |
-| S-23 Abandonment penalty | MVP (Day 3) | One Redis counter in an existing task |
-| GCRA rate limits per IP and per identity | MVP (script and general policies on Day 2, `reserve` on Day 3) | Replaces the fixed-window limits |
+| S-23 Abandonment penalty | MVP (Day 3C) | One Redis counter in an existing task |
+| GCRA rate limits per IP and per identity | MVP (script and general policies on Day 2, `reserve` on Day 3B) | Replaces the fixed-window limits |
 | S-21 Virtual waiting room: pre-queue lottery and identity cutoff | Iteration 2 (CU-17) | Largest block: backend, frontend and tests |
 | S-29 One verified DNI per account | Iteration 2 (CU-18) | Prerequisite of the queue's identity cutoff; simulated provider |
 | S-30 Draw integrity | Iteration 2 (CU-17) | Part of the waiting room |
