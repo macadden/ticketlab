@@ -1,8 +1,8 @@
 """Every `code` the API can answer, read from the exception registry (15-errors.md).
 
 Feeds the enum of Problem.code in the OpenAPI document, so the generated TypeScript types get a
-typed union. Concrete errors live only in the two modules imported here
-(tests/unit/test_errors_registry.py).
+typed union. Concrete errors live only in app/domain/errors.py, app/ports/errors.py and
+app/infrastructure/errors.py, which imports the second (tests/unit/test_errors_registry.py).
 """
 
 import app.infrastructure.errors  # noqa: F401 - registers the infrastructure branch

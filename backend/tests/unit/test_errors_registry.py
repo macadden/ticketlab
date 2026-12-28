@@ -1,6 +1,7 @@
 """The exception registry matches docs/spec/15-errors.md and the 14-logging.md events (S-27)."""
 
 import importlib
+import pickle
 import pkgutil
 import re
 from collections import Counter
@@ -15,6 +16,7 @@ from app.domain.audit import AuditAction
 from app.domain.errors import TicketLabError
 from app.infrastructure import errors as infrastructure
 from app.infrastructure.logging import LogEvent
+from app.ports import errors as ports
 
 SPEC = Path(__file__).resolve().parents[3] / "docs" / "spec" / "15-errors.md"
 
@@ -96,16 +98,30 @@ def test_registry_and_catalogue_do_not_drift() -> None:
     assert declared == {c: row for c, row in catalogue.items() if c not in PENDING_CODES}
 
 
-def test_every_error_class_lives_in_the_two_registry_modules() -> None:
+def test_every_error_class_lives_in_the_three_registry_modules() -> None:
     # Problem.code's enum is built from them; a class declared elsewhere would be missing.
     for module in pkgutil.walk_packages(app.__path__, "app."):
         if ".alembic" not in module.name:
             importlib.import_module(module.name)
     homes = {cls.__module__ for cls in concrete_errors()}
-    assert homes == {domain.__name__, infrastructure.__name__}
+    assert homes == {domain.__name__, ports.__name__, infrastructure.__name__}
     assert error_codes() == sorted({cls.code for cls in concrete_errors()})
 
 
 def test_api_never_marks_a_client_error_retryable() -> None:
     retryable = {cls.__name__ for cls in ERRORS if cls.retryable}
     assert retryable == {"DependencyUnavailable", "TransactionAborted"}
+
+
+def test_every_error_survives_pickling() -> None:
+    # Otherwise Celery logs and stores a wrapper instead of the error (task.failed, exc_type).
+    samples: list[TicketLabError] = [
+        ports.DependencyUnavailable(log_context={"dependency": "redis"}),
+        domain.RateLimited(7, log_context={"bucket": "ip"}),
+        domain.Unauthenticated(domain.TokenRejection.EXPIRED),
+        domain.InvalidRequest((domain.FieldError("title", "too_long", "Too long"),)),
+    ]
+    for error in samples:
+        copy = pickle.loads(pickle.dumps(error))
+        assert type(copy) is type(error)
+        assert (copy.args, vars(copy)) == (error.args, vars(error))

@@ -2,14 +2,15 @@
 
 Pure Python: no FastAPI import. Each concrete class declares its metadata as class attributes and
 the single handler in app/api/errors.py reads them (open/closed, 10-design.md). The infrastructure
-branch is in app/infrastructure/errors.py. tests/unit/test_errors_registry.py keeps both in step
-with the catalogue.
+branch is in app/ports/errors.py and app/infrastructure/errors.py.
+tests/unit/test_errors_registry.py keeps them in step with the catalogue.
 """
 
+import copyreg
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import ClassVar, Literal, override
+from typing import Any, ClassVar, Literal, override
 
 from app.domain.audit import AuditAction, Operation
 
@@ -52,6 +53,12 @@ class TicketLabError(Exception):
         self.params: Mapping[str, str | int] = dict(params or {})
         self.log_context: Mapping[str, str | int] = dict(log_context or {})
         super().__init__(self.code)
+
+    @override
+    def __reduce__(self) -> tuple[Any, ...]:
+        # Exceptions are pickled as cls(*args), which no constructor here accepts. Celery checks
+        # that a task's exception can be pickled and otherwise logs a wrapper in its place.
+        return copyreg.__newobj__, (type(self), *self.args), self.__dict__  # type: ignore[attr-defined]
 
     @property
     def detail(self) -> str | None:
@@ -170,6 +177,14 @@ class TicketLimitExceeded(RuleViolation):
     operation: ClassVar[Operation | None] = Operation.RESERVATION_CREATE
 
 
+class PublishRejection(StrEnum):
+    """`reason` of event.publish_rejected and `code` of each item in `errors`."""
+
+    NOT_DRAFT = "not_draft"
+    NO_TICKET_TYPES = "no_ticket_types"
+    STARTS_AT_PAST = "starts_at_past"
+
+
 class EventNotPublishable(RuleViolation):
     code: ClassVar[str] = "event_not_publishable"
     title: ClassVar[str] = "Event cannot be published"
@@ -182,8 +197,10 @@ class EventNotPublishable(RuleViolation):
         *,
         log_context: Mapping[str, str | int] | None = None,
     ) -> None:
+        # The client gets every reason; the log keeps the first one.
         self._errors = errors
-        super().__init__(log_context=log_context)
+        reason = {"reason": errors[0].code} if errors else {}
+        super().__init__(log_context={**(log_context or {}), **reason})
 
     @property
     @override

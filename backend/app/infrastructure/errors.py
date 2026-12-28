@@ -1,26 +1,22 @@
 """Infrastructure branch of the exception hierarchy (docs/spec/15-errors.md).
 
 Unexpected failures: never shown in detail to the client, logged at ERROR with outcome=error.
+InfrastructureError and DependencyUnavailable are declared in app/ports/errors.py, because services
+decide about them, and re-exported here for the infrastructure code (ADR 0015).
 """
 
 from typing import ClassVar
 
-from app.domain.errors import LogLevelName, TicketLabError
+from app.domain.errors import LogLevelName
+from app.ports.errors import DependencyUnavailable, InfrastructureError
 
-
-class InfrastructureError(TicketLabError):
-    log_level: ClassVar[LogLevelName] = "error"
-
-
-class DependencyUnavailable(InfrastructureError):
-    """A dependency needed by this endpoint is down or timed out (fail closed, 503)."""
-
-    code: ClassVar[str] = "service_unavailable"
-    http_status: ClassVar[int] = 503
-    title: ClassVar[str] = "Service temporarily unavailable"
-    log_event: ClassVar[str | None] = "dependency.unavailable"
-    retryable: ClassVar[bool] = True
-    retry_after_s: ClassVar[int | None] = 5
+__all__ = [
+    "ConfigurationError",
+    "DependencyUnavailable",
+    "InfrastructureError",
+    "IntegrationError",
+    "TransactionAborted",
+]
 
 
 class IntegrationError(InfrastructureError):

@@ -36,18 +36,22 @@ from testcontainers.core.wait_strategies import LogMessageWaitStrategy
 
 from app.adapters.local.dev_tokens import DevTokenIssuer
 from app.infrastructure.broker import broker_url
-from app.infrastructure.container import build_infrastructure
+from app.infrastructure.container import Infrastructure, build_infrastructure
 from app.infrastructure.db.engine import database_url
 from app.infrastructure.settings import Settings
 from app.main import create_app
 from tests.conftest import running_client
 from tests.factories import TEST_JWT_DEV_SECRET, make_settings
 from tests.fakes.audit import InMemoryAuditTrail
+from tests.fakes.failures import InMemoryFailureLog
 from tests.integration.alembic_cli import run_alembic
 
 REPO_DIR = Path(__file__).resolve().parents[3]
 COMPOSE_FILE = REPO_DIR / "infra" / "compose.local.yml"
 COMPOSE_TIMEOUT_S = 60
+BACKEND_DIR = REPO_DIR / "backend"
+IMAGE_TAG = "ticketlab-backend:integration"
+BUILD_TIMEOUT_S = 900
 STARTUP_TIMEOUT_S = 120
 
 
@@ -228,14 +232,37 @@ def stack() -> Iterator[Stack]:
             )
 
 
+@pytest.fixture(scope="session")
+def backend_image(stack: Stack) -> str:
+    # The docker CLI (BuildKit) is required: the Dockerfile uses RUN --mount=type=cache.
+    result = subprocess.run(
+        ["docker", "build", "--quiet", "--tag", IMAGE_TAG, str(BACKEND_DIR)],
+        capture_output=True,
+        text=True,
+        timeout=BUILD_TIMEOUT_S,
+    )
+    assert result.returncode == 0, f"image build failed:\n{result.stderr[-4000:]}"
+    inspect = subprocess.run(
+        ["docker", "image", "inspect", "--format", "{{.Config.User}}", IMAGE_TAG],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    # The image runs as the non-root user created in backend/Dockerfile (.claude/rules/infra.md).
+    assert inspect.stdout.strip() == "ticketlab"
+    return IMAGE_TAG
+
+
 @dataclass(frozen=True)
 class Api:
-    """The real app over the migrated stack, with the audit trail replaced by the fake."""
+    """The real app over the migrated stack, with fakes for the audit trail and failure log."""
 
     client: AsyncClient
     audit: InMemoryAuditTrail
     settings: Settings
     issuer: DevTokenIssuer
+    infrastructure: Infrastructure
+    failures: InMemoryFailureLog
 
     def auth(self, email: str, *groups: str) -> dict[str, str]:
         return {"Authorization": f"Bearer {self.issuer.issue(email, groups)}"}
@@ -251,9 +278,11 @@ def random_peer() -> tuple[str, int]:
 async def running_api(settings: Settings, peer: tuple[str, int]) -> AsyncIterator[Api]:
     infrastructure = build_infrastructure(settings)
     audit = infrastructure.audit_trail = InMemoryAuditTrail()
+    failures = infrastructure.failure_log = InMemoryFailureLog()
     app = create_app(settings, infrastructure=infrastructure)
     async with running_client(app, peer=peer) as client:
-        yield Api(client, audit, settings, DevTokenIssuer(TEST_JWT_DEV_SECRET))
+        issuer = DevTokenIssuer(TEST_JWT_DEV_SECRET)
+        yield Api(client, audit, settings, issuer, infrastructure, failures)
 
 
 @pytest.fixture

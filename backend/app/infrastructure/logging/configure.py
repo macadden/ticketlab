@@ -44,6 +44,20 @@ THIRD_PARTY_LEVELS: dict[str, int] = {
     # writes its own task.succeeded line instead.
     "celery.app.trace": logging.WARNING,
 }
+# Description Celery gives an ordinary task failure (celery/app/trace.py, log_policy_unexpected).
+_TASK_FAILURE = "raised unexpected"
+
+
+def drop_celery_task_failure(record: logging.LogRecord) -> bool:
+    """Filter of `celery.app.trace`: drop its own line for a failed task.
+
+    TicketLab logs that failure once, as task.failed (app/worker/task_logging.py). Every other
+    record passes: internal errors and failures of Celery's own cleanup are logged nowhere else.
+    """
+    data = getattr(record, "data", None)
+    return not (isinstance(data, dict) and data.get("description") == _TASK_FAILURE)
+
+
 # Loggers that libraries give their own handlers; they must propagate to the root handler instead.
 _PROPAGATING = ("uvicorn", "uvicorn.error", "celery", "celery.task", "celery.redirected")
 
@@ -198,6 +212,8 @@ def configure_logging(settings: Settings, *, secrets: Iterable[str] = ()) -> Non
     access.disabled = True
     for name, level in THIRD_PARTY_LEVELS.items():
         logging.getLogger(name).setLevel(max(level, logging.getLevelName(settings.log_level)))
+    # Adding the same function twice is a no-op.
+    logging.getLogger("celery.app.trace").addFilter(drop_celery_task_failure)
 
     structlog.configure(
         processors=[

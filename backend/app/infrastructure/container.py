@@ -4,9 +4,9 @@ This module holds the shared base and build_infrastructure(); each family lives 
 (local_infrastructure.py, aws_infrastructure.py) and builds the complete adapter family for its
 runtime. Ports are added on the day they are built.
 
-Shared resources (async engine, Redis client) are created in start(), called from the FastAPI
-lifespan or from worker_process_init inside the worker's asyncio.Runner (ADR 0011), and released
-in aclose(). Nothing is created at import time or in __init__.
+Shared resources (async engine, Redis client, task dispatcher) are created in start(), called from
+the FastAPI lifespan or from worker_process_init inside the worker's asyncio.Runner (ADR 0011), and
+released in aclose(). Nothing is created at import time or in __init__.
 """
 
 import asyncio
@@ -18,8 +18,12 @@ from typing import assert_never
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from app.adapters.celery_task_dispatcher import CeleryTaskDispatcher
+from app.adapters.redis_stock_counter import RedisStockCounter
 from app.adapters.structlog_audit_trail import StructlogAuditTrail
+from app.adapters.structlog_failure_log import StructlogFailureLog
 from app.infrastructure.broker import broker_url
+from app.infrastructure.celery_config import create_producer_app
 from app.infrastructure.db.engine import create_app_engine
 from app.infrastructure.errors import ConfigurationError, DependencyUnavailable
 from app.infrastructure.rate_limit import RateLimiter
@@ -27,6 +31,8 @@ from app.infrastructure.readiness import check_dependencies
 from app.infrastructure.redis_client import create_redis
 from app.infrastructure.settings import Settings
 from app.ports.audit import AuditTrail
+from app.ports.failures import FailureLog
+from app.ports.stock import StockCounter
 from app.ports.tokens import TokenVerifier
 
 # /health/ready is unauthenticated and exempt from rate limits (06-api.md): one probe at a time and
@@ -40,13 +46,16 @@ class SharedResources:
     sessions: async_sessionmaker[AsyncSession]
     redis: Redis
     rate_limiter: RateLimiter
+    stock: StockCounter
+    tasks: CeleryTaskDispatcher
 
 
 class Infrastructure(ABC):
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
-        # The same adapter in both runtimes and no I/O to open, so it exists before start().
+        # The same adapters in both runtimes and no I/O to open, so they exist before start().
         self.audit_trail: AuditTrail = StructlogAuditTrail()
+        self.failure_log: FailureLog = StructlogFailureLog()
         self._resources: SharedResources | None = None
         self._ready_lock = asyncio.Lock()
         self._ready_valid_until = 0.0
@@ -87,11 +96,14 @@ class Infrastructure(ABC):
                 sessions=async_sessionmaker(engine, expire_on_commit=False),
                 redis=redis,
                 rate_limiter=RateLimiter(redis),
+                stock=RedisStockCounter(redis),
+                tasks=CeleryTaskDispatcher(create_producer_app(self.settings)),
             )
 
     async def aclose(self) -> None:
         resources, self._resources = self._resources, None
         if resources is not None:
+            await resources.tasks.aclose()
             await resources.redis.aclose()
             await resources.engine.dispose()
 

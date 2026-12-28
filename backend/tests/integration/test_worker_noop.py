@@ -5,9 +5,7 @@ prefork child builds its own asyncio.Runner, async engine and Redis client in wo
 and runs noop's dependency check through them (05-async.md). The test client sends from the host.
 """
 
-import subprocess
 from collections.abc import Iterator
-from pathlib import Path
 
 import pytest
 from celery import Celery
@@ -16,33 +14,10 @@ from testcontainers.core.container import DockerContainer
 from testcontainers.core.wait_strategies import LogMessageWaitStrategy
 
 from app.infrastructure.broker import broker_url, result_backend_url
+from app.infrastructure.celery_config import task_queues
 from tests.integration.conftest import Stack
 
-BACKEND_DIR = Path(__file__).resolve().parents[2]
-IMAGE_TAG = "ticketlab-backend:integration"
 RESULT_TIMEOUT_S = 60
-BUILD_TIMEOUT_S = 900
-
-
-@pytest.fixture(scope="session")
-def backend_image(stack: Stack) -> str:
-    # The docker CLI (BuildKit) is required: the Dockerfile uses RUN --mount=type=cache.
-    result = subprocess.run(
-        ["docker", "build", "--quiet", "--tag", IMAGE_TAG, str(BACKEND_DIR)],
-        capture_output=True,
-        text=True,
-        timeout=BUILD_TIMEOUT_S,
-    )
-    assert result.returncode == 0, f"image build failed:\n{result.stderr[-4000:]}"
-    inspect = subprocess.run(
-        ["docker", "image", "inspect", "--format", "{{.Config.User}}", IMAGE_TAG],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    # The image runs as the non-root user created in backend/Dockerfile (.claude/rules/infra.md).
-    assert inspect.stdout.strip() == "ticketlab"
-    return IMAGE_TAG
 
 
 @pytest.fixture
@@ -64,7 +39,13 @@ def _client(stack: Stack) -> Celery:
         broker=broker_url(stack.settings),
         backend=result_backend_url(stack.settings),
     )
-    client.conf.update(task_serializer="json", accept_content=["json"], result_serializer="json")
+    # The queues exactly as the worker declares them: RabbitMQ refuses any other arguments.
+    client.conf.update(
+        task_serializer="json",
+        accept_content=["json"],
+        result_serializer="json",
+        task_queues=task_queues(),
+    )
     return client
 
 

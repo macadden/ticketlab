@@ -1,0 +1,80 @@
+"""TaskDispatcher contract: the Celery adapter (both runtimes) and the in-memory fake agree."""
+
+import uuid
+from collections.abc import AsyncIterator, Callable, Iterator
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from app.adapters.celery_task_dispatcher import CeleryTaskDispatcher
+from app.domain.ids import new_id
+from app.infrastructure.celery_config import create_producer_app
+from app.ports.errors import DependencyUnavailable
+from app.ports.tasks import TaskDispatcher
+from tests.containers import RabbitServer, rabbitmq_server
+from tests.factories import make_settings
+from tests.fakes.tasks import InMemoryTaskDispatcher
+
+type Message = tuple[str, list[str], timedelta]
+
+
+@dataclass
+class Case:
+    working: TaskDispatcher
+    broken: TaskDispatcher
+    messages: Callable[[], list[Message]]
+
+
+@pytest.fixture(scope="module")
+def broker() -> Iterator[RabbitServer]:
+    with rabbitmq_server() as server:
+        yield server
+
+
+def _read_queue(broker: RabbitServer) -> list[Message]:
+    found: list[Message] = []
+    with broker.connection() as connection:
+        queue = connection.channel()
+        while (message := queue.basic_get("default", no_ack=True)) is not None:
+            headers = message.headers
+            delay = timedelta(0)
+            if headers["eta"] is not None:
+                delay = datetime.fromisoformat(headers["eta"]) - datetime.now(UTC)
+            args = connection.channel().message_to_python(message).payload[0]
+            found.append((headers["task"], args, delay))
+    return found
+
+
+@pytest.fixture(params=["in_memory", pytest.param("celery", marks=pytest.mark.integration)])
+async def case(request: pytest.FixtureRequest) -> AsyncIterator[Case]:
+    if request.param == "in_memory":
+        fake, down = InMemoryTaskDispatcher(), InMemoryTaskDispatcher()
+        down.available = False
+        yield Case(
+            fake,
+            down,
+            lambda: [(d.task, [str(a) for a in d.args], d.delay) for d in fake.dispatched],
+        )
+        return
+    broker: RabbitServer = request.getfixturevalue("broker")
+    working = CeleryTaskDispatcher(create_producer_app(broker.settings))
+    unreachable = CeleryTaskDispatcher(create_producer_app(make_settings("local")))
+    yield Case(working, unreachable, lambda: _read_queue(broker))
+    await working.aclose()
+    await unreachable.aclose()
+
+
+@pytest.mark.parametrize("seconds", [600, 0, -5])
+async def test_expire_reservation_is_enqueued_once_with_its_delay(case: Case, seconds: int) -> None:
+    reservation_id: uuid.UUID = new_id()
+    await case.working.expire_reservation(reservation_id, delay=timedelta(seconds=seconds))
+    [(task, args, delay)] = case.messages()
+    assert (task, args) == ("expire_reservation", [str(reservation_id)])
+    assert abs(delay - timedelta(seconds=max(0, seconds))) < timedelta(seconds=10)
+
+
+async def test_an_unreachable_broker_raises_dependency_unavailable(case: Case) -> None:
+    with pytest.raises(DependencyUnavailable) as caught:
+        await case.broken.expire_reservation(new_id(), delay=timedelta(0))
+    assert caught.value.log_context == {"dependency": "rabbitmq"}

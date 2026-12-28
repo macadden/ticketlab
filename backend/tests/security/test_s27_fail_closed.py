@@ -1,5 +1,7 @@
 """S-27: a security check that cannot run refuses the request; it is never skipped."""
 
+import time
+
 import pytest
 
 from app.adapters.local.dev_tokens import DevTokenIssuer
@@ -21,6 +23,16 @@ async def test_redis_down_during_rate_limiting_answers_503() -> None:
     assert response.json()["code"] == "service_unavailable"
     assert response.headers["Retry-After"] == "5"
     assert "redis" not in response.text.lower()
+
+
+async def test_a_refused_redis_connection_is_not_retried() -> None:
+    # The client's default ten retries took 3 to 5 s to answer (S-05).
+    async with running_client(create_app(make_settings("local"))) as client:
+        started = time.monotonic()
+        response = await client.get("/api/v1/me", headers=AUTH)
+        elapsed = time.monotonic() - started
+    assert response.status_code == 503
+    assert elapsed < 1
 
 
 @pytest.mark.parametrize(
