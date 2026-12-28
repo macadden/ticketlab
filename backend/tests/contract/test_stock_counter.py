@@ -10,7 +10,7 @@ from app.adapters.redis_stock_counter import RedisStockCounter, stock_key
 from app.domain.ids import new_id
 from app.infrastructure.redis_client import create_redis
 from app.ports.errors import DependencyUnavailable
-from app.ports.stock import StockCounter
+from app.ports.stock import StockCounter, StockReply
 from tests.containers import RedisServer, redis_server
 from tests.factories import make_settings
 from tests.fakes.stock import InMemoryStockCounter
@@ -64,7 +64,28 @@ async def test_an_existing_counter_is_never_overwritten(case: Case) -> None:
     assert (await case.units(loaded), await case.units(missing)) == (98, 7)
 
 
+async def test_reserve_takes_every_ticket_type_or_none(case: Case) -> None:
+    first, second, missing = new_id(), new_id(), new_id()
+    await case.working.initialise({first: 5, second: 2})
+    assert await case.working.reserve({first: 3, second: 2}) is StockReply.RESERVED
+    assert (await case.units(first), await case.units(second)) == (2, 0)
+    assert await case.working.reserve({first: 1, second: 1}) is StockReply.SHORT
+    assert await case.working.reserve({first: 1, missing: 1}) is StockReply.COLD
+    assert (await case.units(first), await case.units(second)) == (2, 0)
+    assert await case.units(missing) is None
+
+
+async def test_release_never_creates_a_counter(case: Case) -> None:
+    # Created with the released units only, it would hide the rest of the stock.
+    known, missing = new_id(), new_id()
+    await case.working.initialise({known: 5})
+    await case.working.release({known: 2, missing: 2})
+    assert (await case.units(known), await case.units(missing)) == (7, None)
+
+
 async def test_an_unreachable_store_raises_dependency_unavailable(case: Case) -> None:
-    with pytest.raises(DependencyUnavailable) as caught:
-        await case.broken.initialise({new_id(): 1})
-    assert caught.value.log_context == {"dependency": "redis"}
+    units = {new_id(): 1}
+    for call in (case.broken.initialise, case.broken.reserve, case.broken.release):
+        with pytest.raises(DependencyUnavailable) as caught:
+            await call(units)
+        assert caught.value.log_context == {"dependency": "redis"}
