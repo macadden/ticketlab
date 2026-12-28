@@ -72,7 +72,7 @@ Spec: `docs/spec/02-architecture.md`, `03-domain.md`, `04-flows.md`, `05-async.m
 - Services enqueue only through the `TaskDispatcher` port, after commit. Queues, routes and settings live in `app/infrastructure/celery_config.py` (ADR 0015).
 - Tasks live in `app/worker/tasks/`, take IDs (never ORM objects or personal data), run one service through the process's `asyncio.Runner` and contain no business logic (Command). They are routed by name to `default`, `payments` or `tickets` as listed in `05-async.md`. Run exactly one Beat process.
 - Global config: `task_acks_late=True`, `task_reject_on_worker_lost=True`, `task_acks_on_failure_or_timeout=False` (final failures reach `dead_letter`), `worker_prefetch_multiplier=1`, `worker_hijack_root_logger=False`, `task_ignore_result=True`, JSON serializer only.
-- Retries: `autoretry_for` only on transient errors, exponential backoff, max retries as specified; exhausted tasks end in the dead-letter queue.
+- Retries: `autoretry_for` only on transient errors, exponential backoff with `retry_backoff_max=MAX_COUNTDOWN_S` (16 s, the longest wait allowed on a work queue; ADR 0016), max retries as specified; exhausted tasks end in the dead-letter queue.
 - Idempotency: check state first, then act; record work that is not naturally idempotent in `processed_tasks`.
 
 ## Testing

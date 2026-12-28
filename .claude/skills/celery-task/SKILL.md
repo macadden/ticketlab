@@ -10,7 +10,7 @@ description: Use when adding or changing a Celery task, Beat schedule, queue rou
 3. Idempotency: the service checks state before acting; non-idempotent side effects are recorded in `processed_tasks` or use deterministic keys. Write the guard first, then the effect.
 4. Crash safety: assume the worker dies after any line. A rerun must complete or no-op. Take advisory locks first (`pg_advisory_xact_lock`, `05-async.md`), then row locks with `FOR UPDATE` in the fixed order payment → reservation → ticket types by `ticket_type_id`. Redis side effects (stock release, abandonment counter) run after commit.
 5. Routing by task name to `default`, `payments` or `tickets`; queues declared with `x-dead-letter-exchange=dlx`.
-6. Retries: `autoretry_for` with transient exceptions only, `retry_backoff=True`, `max_retries` from the spec.
+6. Retries: `autoretry_for` with transient exceptions only, `retry_backoff=True`, `retry_backoff_max=MAX_COUNTDOWN_S`, `max_retries` from the spec. No countdown, ETA or manual `self.retry()` wait above 16 s; longer waits use a wait queue (ADR 0016).
 7. Events for other components go to `outbox_events` in the same transaction; only `relay_outbox` publishes.
 8. Redis: stock only through `reserve_stock` / `release_stock` or `reconcile_stock`; set the TTL from the Redis keys table; keys use `identity_hash`.
 9. Never put tokens, QR payloads, emails or presigned URLs in arguments, results or logs.
