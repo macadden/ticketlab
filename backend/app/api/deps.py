@@ -35,6 +35,7 @@ from app.services.organizer_events import (
     DeleteTicketType,
     GetOrganizerEvent,
     ListOrganizerEvents,
+    PublishEvent,
     UpdateEvent,
 )
 
@@ -167,6 +168,12 @@ def create_event(transactions: TransactionsDep, infra: InfrastructureDep) -> Cre
 
 def update_event(transactions: TransactionsDep, infra: InfrastructureDep) -> UpdateEvent:
     return UpdateEvent(transactions, infra.audit_trail, _utc_now)
+
+
+def publish_event(transactions: TransactionsDep, infra: InfrastructureDep) -> PublishEvent:
+    return PublishEvent(
+        transactions, infra.audit_trail, infra.resources.stock, infra.failure_log, _utc_now
+    )
 
 
 def get_organizer_event(

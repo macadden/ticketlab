@@ -3,7 +3,12 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from app.domain.audit import Operation
-from app.domain.errors import EventChangeRejection, EventNotEditable, InvalidRequest
+from app.domain.errors import (
+    EventChangeRejection,
+    EventNotEditable,
+    EventNotPublishable,
+    InvalidRequest,
+)
 from app.domain.events import (
     Event,
     EventStatus,
@@ -101,3 +106,49 @@ def test_the_eleventh_ticket_type_is_refused_with_an_error_item() -> None:
 def test_available_units() -> None:
     kind = TicketType(new_id(), new_id(), "General", 1000, capacity=10, sold=3, held=2)
     assert kind.available == 5
+
+
+def _refused(event: Event, ticket_types: int, now: datetime) -> EventNotPublishable:
+    status, version = event.status, event.version
+    with pytest.raises(EventNotPublishable) as caught:
+        event.publish(ticket_types, now)
+    assert (event.status, event.version) == (status, version)
+    return caught.value
+
+
+def test_publishing_a_draft_changes_its_status_and_version() -> None:
+    event = _event(EventStatus.DRAFT)
+    event.publish(1, NOW)
+    assert (event.status, event.version) == (EventStatus.PUBLISHED, 2)
+
+
+@pytest.mark.parametrize(
+    ("status", "ticket_types", "now", "expected"),
+    [
+        (EventStatus.PUBLISHED, 1, NOW, [("status", "not_draft")]),
+        (EventStatus.CANCELLED, 1, NOW, [("status", "not_draft")]),
+        (EventStatus.DRAFT, 0, NOW, [("ticket_types", "no_ticket_types")]),
+        (EventStatus.DRAFT, 1, NOW + HOUR, [("starts_at", "starts_at_past")]),
+        (
+            EventStatus.PUBLISHED,
+            0,
+            NOW + HOUR,
+            [
+                ("status", "not_draft"),
+                ("ticket_types", "no_ticket_types"),
+                ("starts_at", "starts_at_past"),
+            ],
+        ),
+    ],
+)
+def test_a_refusal_lists_every_reason_and_logs_the_first(
+    status: EventStatus, ticket_types: int, now: datetime, expected: list[tuple[str, str]]
+) -> None:
+    event = _event(status)
+    refusal = _refused(event, ticket_types, now)
+    assert [(e.field, e.code) for e in refusal.field_errors] == expected
+    assert refusal.log_context == {
+        "reason": expected[0][1],
+        "resource_type": "event",
+        "resource_id": str(event.id),
+    }

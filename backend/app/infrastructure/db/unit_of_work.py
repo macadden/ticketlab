@@ -158,6 +158,7 @@ class SqlEventRepository:
                 venue=event.venue,
                 starts_at=event.starts_at,
                 on_sale_at=event.on_sale_at,
+                status=event.status.value,
                 version=event.version,
             )
             .execution_options(synchronize_session=False)

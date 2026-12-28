@@ -1,4 +1,4 @@
-"""Events and ticket types of an organizer (CU-02; docs/spec/06-api.md).
+"""Events and ticket types of an organizer (CU-02, CU-04; docs/spec/06-api.md).
 
 Every use case checks ownership: somebody else's event is audited as authz.denied and answered as
 404 not_found (15-errors.md, "Handler pipeline"). Changes lock the event row first, so the status
@@ -21,9 +21,12 @@ from app.domain.events import (
     validate_schedule,
 )
 from app.domain.ids import new_id
-from app.domain.outbox import event_updated
+from app.domain.outbox import event_published, event_updated
 from app.ports.audit import AuditTrail
+from app.ports.errors import DependencyUnavailable
+from app.ports.failures import FailureLog
 from app.ports.persistence import Transactions
+from app.ports.stock import StockCounter
 
 type Clock = Callable[[], datetime]
 
@@ -145,6 +148,43 @@ class UpdateEvent(_OrganizerUseCase):
             self._record(
                 AuditAction.EVENT_UPDATED, Operation.EVENT_UPDATE, ResourceType.EVENT, event.id
             )
+        return EventWithTicketTypes(event, ticket_types)
+
+
+class PublishEvent(_OrganizerUseCase):
+    """CU-04 (F5 step 1 in docs/spec/04-flows.md)."""
+
+    def __init__(
+        self,
+        transactions: Transactions,
+        audit_trail: AuditTrail,
+        stock: StockCounter,
+        failure_log: FailureLog,
+        clock: Clock,
+    ) -> None:
+        super().__init__(transactions, audit_trail)
+        self._stock = stock
+        self._failure_log = failure_log
+        self._clock = clock
+
+    async def execute(self, organizer_id: uuid.UUID, event_id: uuid.UUID) -> EventWithTicketTypes:
+        async with self._transactions() as uow:
+            event = self._owned(
+                await uow.events.get_for_update(event_id), organizer_id, Operation.EVENT_PUBLISH
+            )
+            ticket_types = await uow.events.ticket_types(event_id)
+            event.publish(len(ticket_types), self._clock())
+            await uow.events.save(event)
+            await uow.outbox.add(event_published(event, ticket_types))
+        self._record(
+            AuditAction.EVENT_PUBLISHED, Operation.EVENT_PUBLISH, ResourceType.EVENT, event.id
+        )
+        try:
+            await self._stock.initialise({t.id: t.available for t in ticket_types})
+        except DependencyUnavailable as exc:
+            # The event is published: that is never undone or reported as a failure. The first
+            # reservation loads a missing counter from PostgreSQL (F1).
+            self._failure_log.handled(exc)
         return EventWithTicketTypes(event, ticket_types)
 
 

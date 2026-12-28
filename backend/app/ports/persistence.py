@@ -37,7 +37,9 @@ class EventRepository(Protocol):
         """Lock the event row: edits, ticket type changes and publishing are serialised (S-11)."""
         ...
 
-    async def save(self, event: Event) -> None: ...
+    async def save(self, event: Event) -> None:
+        """Write the editable fields, status and version of an event read with get_for_update."""
+        ...
 
     async def of_organizer(
         self, organizer_id: uuid.UUID, *, limit: int, offset: int

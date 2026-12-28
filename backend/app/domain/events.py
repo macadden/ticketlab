@@ -7,7 +7,14 @@ from datetime import datetime
 from enum import StrEnum
 
 from app.domain.audit import Operation
-from app.domain.errors import EventChangeRejection, EventNotEditable, FieldError, InvalidRequest
+from app.domain.errors import (
+    EventChangeRejection,
+    EventNotEditable,
+    EventNotPublishable,
+    FieldError,
+    InvalidRequest,
+    PublishRejection,
+)
 
 MAX_TICKET_TYPES_PER_EVENT = 10
 # Issued QR codes embed the start time (business rule 16).
@@ -64,6 +71,33 @@ class Event:
         """Ticket types are created and deleted only while DRAFT."""
         if self.status is not EventStatus.DRAFT:
             raise self._rejection(EventChangeRejection.TICKET_TYPES_LOCKED, operation)
+
+    def publish(self, ticket_types: int, now: datetime) -> None:
+        """DRAFT to PUBLISHED (CU-04). `ticket_types` is counted under the event row lock."""
+        errors: list[FieldError] = []
+        if self.status is not EventStatus.DRAFT:
+            errors.append(FieldError("status", PublishRejection.NOT_DRAFT.value, "Must be DRAFT"))
+        if ticket_types == 0:
+            errors.append(
+                FieldError(
+                    "ticket_types",
+                    PublishRejection.NO_TICKET_TYPES.value,
+                    "Needs at least one ticket type",
+                )
+            )
+        if self.starts_at <= now:
+            errors.append(
+                FieldError(
+                    "starts_at", PublishRejection.STARTS_AT_PAST.value, "Must be in the future"
+                )
+            )
+        if errors:
+            raise EventNotPublishable(
+                tuple(errors),
+                log_context={"resource_type": "event", "resource_id": str(self.id)},
+            )
+        self.status = EventStatus.PUBLISHED
+        self.version += 1
 
     def _rejection(self, reason: EventChangeRejection, operation: Operation) -> EventNotEditable:
         return EventNotEditable(

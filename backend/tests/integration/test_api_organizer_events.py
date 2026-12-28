@@ -1,6 +1,7 @@
-"""Events and ticket types of an organizer (CU-02; docs/spec/06-api.md; S-01, S-05, S-09, S-16)."""
+"""Events and ticket types of an organizer (CU-02, CU-04; 06-api.md; S-01, S-05, S-09, S-16)."""
 
 import asyncio
+import dataclasses
 import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -8,12 +9,16 @@ from typing import Any
 
 import pytest
 from httpx import Response
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 
+from app.adapters.redis_stock_counter import RedisStockCounter, stock_key
 from app.domain.audit import AuditAction, Operation
 from app.domain.events import EventStatus
 from app.infrastructure.db.engine import create_app_engine
 from app.infrastructure.db.models import EventRow, OutboxEventRow
+from app.infrastructure.redis_client import create_redis
+from app.ports.errors import DependencyUnavailable
+from tests.factories import make_settings
 from tests.integration.conftest import Api
 
 UNKNOWN_ID = "019a4b7e-6c1d-7f3a-9b2e-5d8c4a1f0e77"
@@ -126,6 +131,7 @@ def _requests(event_id: str, ticket_type_id: str) -> list[tuple[str, str, Any]]:
     return [
         ("GET", f"/api/v1/organizer/events/{event_id}", None),
         ("PATCH", f"/api/v1/events/{event_id}", {"title": "x"}),
+        ("POST", f"/api/v1/events/{event_id}/publish", None),
         ("POST", f"/api/v1/events/{event_id}/ticket-types", TICKET_TYPE),
         ("DELETE", f"/api/v1/events/{event_id}/ticket-types/{ticket_type_id}", None),
     ]
@@ -140,10 +146,11 @@ async def test_another_organizers_event_is_404_and_audited(
         response = await api.client.request(method, path, json=body, headers=other)
         assert _code(response) == (404, "not_found"), method
     denied = api.audit.of(AuditAction.AUTHZ_DENIED)
-    assert [event.reason for event in denied] == ["not_owner"] * 4
+    assert [event.reason for event in denied] == ["not_owner"] * 5
     assert [event.operation for event in denied] == [
         Operation.EVENT_READ,
         Operation.EVENT_UPDATE,
+        Operation.EVENT_PUBLISH,
         Operation.TICKET_TYPE_CREATE,
         Operation.TICKET_TYPE_DELETE,
     ]
@@ -331,3 +338,225 @@ async def test_editing_a_published_event_writes_the_outbox(
         "poster_key": None,
         "min_price_cents": 5000,
     }
+
+
+# --- Publish (CU-04, F5 step 1) ---
+
+
+async def _add_ticket_type(api: Api, headers: dict[str, str], event_id: str, capacity: int) -> str:
+    response = await api.client.post(
+        f"/api/v1/events/{event_id}/ticket-types",
+        json={**TICKET_TYPE, "capacity": capacity},
+        headers=headers,
+    )
+    assert response.status_code == 201, response.text
+    ticket_type_id: str = response.json()["id"]
+    return ticket_type_id
+
+
+async def _publish(api: Api, headers: dict[str, str], event_id: str) -> Response:
+    return await api.client.post(f"/api/v1/events/{event_id}/publish", headers=headers)
+
+
+async def _stock(api: Api, *ticket_type_ids: str) -> list[int | None]:
+    redis = api.infrastructure.resources.redis
+    values = [await redis.get(stock_key(uuid.UUID(id_))) for id_ in ticket_type_ids]
+    return [None if value is None else int(value) for value in values]
+
+
+async def test_publish_writes_the_outbox_and_the_stock(api: Api, organizer: dict[str, str]) -> None:
+    created = await _create(api, organizer)
+    small = await _add_ticket_type(api, organizer, created["id"], 5)
+    large = await _add_ticket_type(api, organizer, created["id"], 100)
+    response = await _publish(api, organizer, created["id"])
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "PUBLISHED"
+    assert [t["id"] for t in response.json()["ticket_types"]] == [small, large]
+    read = await api.client.get(f"/api/v1/organizer/events/{created['id']}", headers=organizer)
+    assert read.json() == response.json()
+    [row] = await _outbox(api, created["id"])
+    assert row.type == "EventPublished"
+    assert str(row.correlation_id) == response.headers["X-Request-ID"]
+    assert (row.payload["version"], row.payload["status"]) == (2, "PUBLISHED")
+    assert row.payload["min_price_cents"] == TICKET_TYPE["price_cents"]
+    assert await _stock(api, small, large) == [5, 100]
+    [published] = api.audit.of(AuditAction.EVENT_PUBLISHED)
+    assert (published.operation, str(published.resource_id)) == (
+        Operation.EVENT_PUBLISH,
+        created["id"],
+    )
+    assert api.failures.errors == []
+
+
+async def test_a_refused_publish_changes_nothing(api: Api, organizer: dict[str, str]) -> None:
+    created = await _create(api, organizer)
+    empty = await _publish(api, organizer, created["id"])
+    assert _code(empty) == (422, "event_not_publishable")
+    assert empty.json()["errors"] == [
+        {
+            "field": "ticket_types",
+            "code": "no_ticket_types",
+            "message": "Needs at least one ticket type",
+        }
+    ]
+    assert await _outbox(api, created["id"]) == []
+    await _add_ticket_type(api, organizer, created["id"], 1)
+    assert (await _publish(api, organizer, created["id"])).status_code == 200
+    again = await _publish(api, organizer, created["id"])
+    assert [e["code"] for e in again.json()["errors"]] == ["not_draft"]
+    assert len(await _outbox(api, created["id"])) == 1
+    rejected = api.audit.of(AuditAction.EVENT_PUBLISH_REJECTED)
+    assert [e.reason for e in rejected] == ["no_ticket_types", "not_draft"]
+    assert {str(e.resource_id) for e in rejected} == {created["id"]}
+
+
+async def test_redis_failing_after_the_commit_does_not_fail_the_publish(
+    api: Api, organizer: dict[str, str]
+) -> None:
+    created = await _create(api, organizer)
+    ticket_type = await _add_ticket_type(api, organizer, created["id"], 5)
+    # Only the stock counter loses Redis: the rate limit of the same request needs it.
+    unreachable = RedisStockCounter(create_redis(make_settings("local")))
+    infra = api.infrastructure
+    infra._resources = dataclasses.replace(infra.resources, stock=unreachable)
+    response = await _publish(api, organizer, created["id"])
+    assert response.status_code == 200
+    assert response.json()["status"] == "PUBLISHED"
+    assert len(await _outbox(api, created["id"])) == 1
+    assert len(api.audit.of(AuditAction.EVENT_PUBLISHED)) == 1
+    [absorbed] = api.failures.errors
+    assert isinstance(absorbed, DependencyUnavailable)
+    assert absorbed.log_context == {"dependency": "redis"}
+    assert await _stock(api, ticket_type) == [None]
+
+
+_WAITING = text(
+    "SELECT count(*) FROM pg_stat_activity"
+    " WHERE wait_event_type = 'Lock' AND query LIKE '%FROM events%FOR UPDATE%'"
+)
+
+
+async def _in_lock_order(api: Api, event_id: str, *requests: Any) -> list[Response]:
+    """Queue the requests behind a held event row lock, in this order, then release it."""
+    engine = create_app_engine(api.settings)
+    tasks = []
+    try:
+        async with engine.connect() as holder, engine.connect() as observer:
+            await holder.execute(
+                select(EventRow.id).where(EventRow.id == uuid.UUID(event_id)).with_for_update()
+            )
+            for position, request in enumerate(requests, start=1):
+                tasks.append(asyncio.create_task(request))
+                async with asyncio.timeout(10):
+                    while await observer.scalar(_WAITING) != position:
+                        await observer.rollback()  # a new snapshot of pg_stat_activity
+                        await asyncio.sleep(0.02)
+            await holder.rollback()
+            return list(await asyncio.gather(*tasks))
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.parametrize("publish_first", [True, False])
+async def test_publish_races_a_new_ticket_type(
+    api: Api, organizer: dict[str, str], publish_first: bool
+) -> None:
+    created = await _create(api, organizer)
+    existing = await _add_ticket_type(api, organizer, created["id"], 5)
+    publish = _publish(api, organizer, created["id"])
+    add = api.client.post(
+        f"/api/v1/events/{created['id']}/ticket-types", json=TICKET_TYPE, headers=organizer
+    )
+    if publish_first:
+        published, added = await _in_lock_order(api, created["id"], publish, add)
+        assert _code(added) == (409, "event_not_editable")
+        expected = {existing: 5}
+    else:
+        added, published = await _in_lock_order(api, created["id"], add, publish)
+        assert added.status_code == 201
+        expected = {existing: 5, added.json()["id"]: 100}
+    assert published.status_code == 200
+    # What was announced and what is on sale are exactly the ticket types that exist.
+    read = await api.client.get(f"/api/v1/organizer/events/{created['id']}", headers=organizer)
+    assert {t["id"] for t in read.json()["ticket_types"]} == set(expected)
+    assert published.json() == read.json()
+    assert await _stock(api, *expected) == list(expected.values())
+
+
+@pytest.mark.parametrize("publish_first", [True, False])
+async def test_publish_races_the_deletion_of_the_last_ticket_type(
+    api: Api, organizer: dict[str, str], publish_first: bool
+) -> None:
+    created = await _create(api, organizer)
+    only = await _add_ticket_type(api, organizer, created["id"], 5)
+    publish = _publish(api, organizer, created["id"])
+    delete = api.client.delete(
+        f"/api/v1/events/{created['id']}/ticket-types/{only}", headers=organizer
+    )
+    if publish_first:
+        published, deleted = await _in_lock_order(api, created["id"], publish, delete)
+        assert published.status_code == 200
+        assert _code(deleted) == (409, "event_not_editable")
+        assert await _stock(api, only) == [5]
+    else:
+        deleted, published = await _in_lock_order(api, created["id"], delete, publish)
+        assert deleted.status_code == 204
+        assert _code(published) == (422, "event_not_publishable")
+        assert await _outbox(api, created["id"]) == []
+        assert await _stock(api, only) == [None]
+
+
+async def test_two_concurrent_publishes_announce_the_event_once(
+    api: Api, organizer: dict[str, str]
+) -> None:
+    created = await _create(api, organizer)
+    await _add_ticket_type(api, organizer, created["id"], 5)
+    first, second = await _in_lock_order(
+        api,
+        created["id"],
+        _publish(api, organizer, created["id"]),
+        _publish(api, organizer, created["id"]),
+    )
+    assert first.status_code == 200
+    assert _code(second) == (422, "event_not_publishable")
+    assert [e["code"] for e in second.json()["errors"]] == ["not_draft"]
+    assert len(await _outbox(api, created["id"])) == 1
+    assert len(api.audit.of(AuditAction.EVENT_PUBLISHED)) == 1
+
+
+async def test_publish_after_a_racing_edit_announces_the_edited_event(
+    api: Api, organizer: dict[str, str]
+) -> None:
+    created = await _create(api, organizer)
+    await _add_ticket_type(api, organizer, created["id"], 5)
+    edit = api.client.patch(
+        f"/api/v1/events/{created['id']}", json={"title": "Edited"}, headers=organizer
+    )
+    edited, published = await _in_lock_order(
+        api, created["id"], edit, _publish(api, organizer, created["id"])
+    )
+    assert (edited.status_code, published.status_code) == (200, 200)
+    assert published.json()["title"] == "Edited"
+    [row] = await _outbox(api, created["id"])
+    assert (row.payload["title"], row.payload["status"]) == ("Edited", "PUBLISHED")
+
+
+async def test_a_refusal_answers_every_reason(api: Api, organizer: dict[str, str]) -> None:
+    created = await _create(api, organizer)
+    engine = create_app_engine(api.settings)
+    try:
+        async with engine.begin() as connection:
+            await connection.execute(
+                update(EventRow)
+                .where(EventRow.id == uuid.UUID(created["id"]))
+                .values(status="CANCELLED", starts_at=datetime.now(UTC) - timedelta(hours=1))
+            )
+    finally:
+        await engine.dispose()
+    refused = await _publish(api, organizer, created["id"])
+    assert _code(refused) == (422, "event_not_publishable")
+    assert [(e["field"], e["code"]) for e in refused.json()["errors"]] == [
+        ("status", "not_draft"),
+        ("ticket_types", "no_ticket_types"),
+        ("starts_at", "starts_at_past"),
+    ]

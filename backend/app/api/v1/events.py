@@ -1,4 +1,4 @@
-"""Changes to an organizer's events and ticket types (CU-02)."""
+"""Changes to an organizer's events and ticket types (CU-02, CU-04)."""
 
 import uuid
 from typing import Annotated
@@ -22,6 +22,7 @@ from app.services.organizer_events import (
     DeleteTicketType,
     NewEvent,
     NewTicketType,
+    PublishEvent,
     UpdateEvent,
 )
 
@@ -59,6 +60,21 @@ async def update_event(
     """Change the fields sent; the dates only while DRAFT."""
     updated = await service.execute(caller.user.id, event_id, body.model_dump(exclude_unset=True))
     return event_detail(updated)
+
+
+@router.post(
+    "/{event_id}/publish",
+    response_model=OrganizerEventDetail,
+    status_code=status.HTTP_200_OK,
+    responses=problems(*CALLER, 404, 422),
+)
+async def publish_event(
+    caller: WritingOrganizer,
+    event_id: uuid.UUID,
+    service: Annotated[PublishEvent, Depends(deps.publish_event)],
+) -> OrganizerEventDetail:
+    """Put a DRAFT event with ticket types and a future start on sale."""
+    return event_detail(await service.execute(caller.user.id, event_id))
 
 
 @router.post(

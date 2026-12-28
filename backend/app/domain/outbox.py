@@ -8,6 +8,7 @@ from app.domain.events import Event, TicketType
 
 
 class DomainEventType(StrEnum):
+    EVENT_PUBLISHED = "EventPublished"
     EVENT_UPDATED = "EventUpdated"
 
 
@@ -17,10 +18,20 @@ class DomainEvent:
     payload: Mapping[str, str | int | None]
 
 
+def event_published(event: Event, ticket_types: Sequence[TicketType]) -> DomainEvent:
+    return _search_document(DomainEventType.EVENT_PUBLISHED, event, ticket_types)
+
+
 def event_updated(event: Event, ticket_types: Sequence[TicketType]) -> DomainEvent:
+    return _search_document(DomainEventType.EVENT_UPDATED, event, ticket_types)
+
+
+def _search_document(
+    type_: DomainEventType, event: Event, ticket_types: Sequence[TicketType]
+) -> DomainEvent:
     """The full search document, so the indexer never calls back into the API (F5)."""
     return DomainEvent(
-        type=DomainEventType.EVENT_UPDATED,
+        type=type_,
         payload={
             "event_id": str(event.id),
             "version": event.version,
