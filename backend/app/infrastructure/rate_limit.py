@@ -47,6 +47,7 @@ class Quota:
 class RateLimitPolicy(Enum):
     """name in the Redis key, quota per identity, quota per IP."""
 
+    RESERVE = ("reserve", Quota(5, 60), Quota(20, 60))
     WRITE = ("write", Quota(30, 60), Quota(60, 60))
     READ = ("read", Quota(120, 60), Quota(240, 60))
     DEV_TOKEN = ("dev_token", None, Quota(30, 60))

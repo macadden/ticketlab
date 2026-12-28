@@ -26,7 +26,8 @@ from pathlib import Path
 os.environ.setdefault("TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE", "/var/run/docker.sock")
 
 import pytest
-from httpx import AsyncClient
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
 from kombu import Connection
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
@@ -257,6 +258,7 @@ def backend_image(stack: Stack) -> str:
 class Api:
     """The real app over the migrated stack, with fakes for the audit trail and failure log."""
 
+    app: FastAPI
     client: AsyncClient
     audit: InMemoryAuditTrail
     settings: Settings
@@ -266,6 +268,11 @@ class Api:
 
     def auth(self, email: str, *groups: str) -> dict[str, str]:
         return {"Authorization": f"Bearer {self.issuer.issue(email, groups)}"}
+
+    def from_another_ip(self) -> AsyncClient:
+        """A client in its own /64: many buyers must not share one IP bucket (S-05)."""
+        transport = ASGITransport(app=self.app, client=random_peer())
+        return AsyncClient(transport=transport, base_url="http://localhost")
 
 
 def random_peer() -> tuple[str, int]:
@@ -282,7 +289,7 @@ async def running_api(settings: Settings, peer: tuple[str, int]) -> AsyncIterato
     app = create_app(settings, infrastructure=infrastructure)
     async with running_client(app, peer=peer) as client:
         issuer = DevTokenIssuer(TEST_JWT_DEV_SECRET)
-        yield Api(client, audit, settings, issuer, infrastructure, failures)
+        yield Api(app, client, audit, settings, issuer, infrastructure, failures)
 
 
 @pytest.fixture

@@ -10,7 +10,6 @@ bucket: 06-api.md lists every refusal that comes first.
 
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from typing import Annotated
 
 import structlog
@@ -24,6 +23,7 @@ from app.domain.errors import AuthzDenial, Forbidden, TokenRejection, Unauthenti
 from app.domain.ids import parse_id
 from app.domain.principal import Principal, Role
 from app.domain.users import User
+from app.infrastructure.clock import utc_now
 from app.infrastructure.container import Infrastructure
 from app.infrastructure.db.unit_of_work import SqlTransactions
 from app.infrastructure.rate_limit import RateLimitPolicy
@@ -38,6 +38,7 @@ from app.services.organizer_events import (
     PublishEvent,
     UpdateEvent,
 )
+from app.services.reservations import GetReservation, ReserveTickets
 
 
 def get_infrastructure(request: Request) -> Infrastructure:
@@ -148,14 +149,11 @@ def anonymous_limit(policy: RateLimitPolicy) -> Callable[..., Awaitable[None]]:
 
 ReadingCaller = Annotated[Caller, Depends(require_caller(RateLimitPolicy.READ))]
 ReadingOrganizer = Annotated[Caller, Depends(require_caller(RateLimitPolicy.READ, Role.ORGANIZER))]
+ReservingCaller = Annotated[Caller, Depends(require_caller(RateLimitPolicy.RESERVE))]
 WritingOrganizer = Annotated[Caller, Depends(require_caller(RateLimitPolicy.WRITE, Role.ORGANIZER))]
 
 
 # --- Use cases ------------------------------------------------------------------------------------
-
-
-def _utc_now() -> datetime:
-    return datetime.now(UTC)
 
 
 def complete_door_assignments(transactions: TransactionsDep) -> CompleteDoorAssignments:
@@ -163,16 +161,16 @@ def complete_door_assignments(transactions: TransactionsDep) -> CompleteDoorAssi
 
 
 def create_event(transactions: TransactionsDep, infra: InfrastructureDep) -> CreateEvent:
-    return CreateEvent(transactions, infra.audit_trail, _utc_now)
+    return CreateEvent(transactions, infra.audit_trail, utc_now)
 
 
 def update_event(transactions: TransactionsDep, infra: InfrastructureDep) -> UpdateEvent:
-    return UpdateEvent(transactions, infra.audit_trail, _utc_now)
+    return UpdateEvent(transactions, infra.audit_trail, utc_now)
 
 
 def publish_event(transactions: TransactionsDep, infra: InfrastructureDep) -> PublishEvent:
     return PublishEvent(
-        transactions, infra.audit_trail, infra.resources.stock, infra.failure_log, _utc_now
+        transactions, infra.audit_trail, infra.resources.stock, infra.failure_log, utc_now
     )
 
 
@@ -194,3 +192,19 @@ def add_ticket_type(transactions: TransactionsDep, infra: InfrastructureDep) -> 
 
 def delete_ticket_type(transactions: TransactionsDep, infra: InfrastructureDep) -> DeleteTicketType:
     return DeleteTicketType(transactions, infra.audit_trail)
+
+
+def reserve_tickets(transactions: TransactionsDep, infra: InfrastructureDep) -> ReserveTickets:
+    resources = infra.resources
+    return ReserveTickets(
+        transactions,
+        infra.audit_trail,
+        resources.stock,
+        resources.tasks,
+        infra.failure_log,
+        utc_now,
+    )
+
+
+def get_reservation(transactions: TransactionsDep, infra: InfrastructureDep) -> GetReservation:
+    return GetReservation(transactions, infra.audit_trail, utc_now)

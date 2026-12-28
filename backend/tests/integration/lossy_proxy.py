@@ -1,0 +1,79 @@
+"""A TCP proxy that loses the server's answer to one chosen message.
+
+The server receives and executes the message; the client never learns about it. That is the case no
+mock reproduces faithfully: the change is applied and the caller sees an error.
+"""
+
+import asyncio
+import contextlib
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+
+class LossyProxy:
+    def __init__(self, host: str, port: int) -> None:
+        self._target = (host, port)
+        self._needles: list[bytes] = []
+        self._cut = True
+        self.port = 0
+        self.lost = asyncio.Event()
+
+    def lose_answer_after(self, *needles: bytes, cut: bool = True) -> None:
+        """Lose the answer to the message with the last needle, once the others passed in order.
+
+        `cut` closes the connection; otherwise the client is left waiting.
+        """
+        self._needles, self._cut = list(needles), cut
+        self.lost.clear()
+
+    def _is_the_one(self, data: bytes) -> bool:
+        while self._needles and (at := data.find(self._needles[0])) >= 0:
+            data = data[at + len(self._needles.pop(0)) :]
+            if not self._needles:
+                return True
+        return False
+
+    async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        up_reader, up_writer = await asyncio.open_connection(*self._target)
+        losing = False
+
+        async def upstream() -> None:
+            nonlocal losing
+            while data := await reader.read(65536):
+                losing = losing or self._is_the_one(data)
+                up_writer.write(data)
+                await up_writer.drain()
+
+        async def downstream() -> None:
+            while data := await up_reader.read(65536):
+                if losing:  # the server answered, so it has executed the message
+                    self.lost.set()
+                    if self._cut:
+                        return
+                    continue
+                writer.write(data)
+                await writer.drain()
+
+        pumps = [asyncio.create_task(upstream()), asyncio.create_task(downstream())]
+        try:
+            await asyncio.wait(pumps, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for pump in pumps:
+                pump.cancel()
+            await asyncio.gather(*pumps, return_exceptions=True)
+            for side in (writer, up_writer):
+                side.transport.abort()
+
+
+@asynccontextmanager
+async def lossy_proxy(host: str, port: int) -> AsyncIterator[LossyProxy]:
+    proxy = LossyProxy(host, port)
+    server = await asyncio.start_server(proxy.handle, "127.0.0.1", 0)
+    proxy.port = server.sockets[0].getsockname()[1]
+    try:
+        yield proxy
+    finally:
+        server.close()
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(2):
+                await server.wait_closed()

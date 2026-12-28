@@ -24,6 +24,8 @@ AWS_ROUTES = {
     ("/api/v1/events/{event_id}/ticket-types", "post"),
     ("/api/v1/events/{event_id}/ticket-types/{ticket_type_id}", "delete"),
     ("/api/v1/organizer/events", "get"),
+    ("/api/v1/reservations", "post"),
+    ("/api/v1/reservations/{reservation_id}", "get"),
     ("/api/v1/organizer/events/{event_id}", "get"),
 }
 DEV_ROUTES = {("/api/v1/auth/dev-token", "post")}

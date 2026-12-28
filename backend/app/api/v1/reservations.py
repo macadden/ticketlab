@@ -1,0 +1,66 @@
+"""Reservations of the caller (CU-06; F1 in docs/spec/04-flows.md)."""
+
+import uuid
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, Header, Response, status
+
+from app.api import deps
+from app.api.deps import ReadingCaller, ReservingCaller
+from app.api.v1.mappers import reservation_response
+from app.api.v1.responses import CALLER, problems
+from app.api.v1.schemas.reservations import (
+    IdempotencyKey,
+    ReservationCreateRequest,
+    ReservationResponse,
+)
+from app.domain.errors import IdempotencyKeyRequired
+from app.domain.reservations import ReservationLine
+from app.services.reservations import GetReservation, ReservationRequest, ReserveTickets
+
+router = APIRouter(prefix="/reservations", tags=["reservations"])
+
+
+@router.post(
+    "",
+    response_model=ReservationResponse,
+    status_code=status.HTTP_201_CREATED,
+    responses={
+        **problems(*CALLER, 409, 422),
+        200: {"model": ReservationResponse, "description": "Already stored under the same key"},
+    },
+)
+async def create_reservation(
+    caller: ReservingCaller,
+    body: ReservationCreateRequest,
+    service: Annotated[ReserveTickets, Depends(deps.reserve_tickets)],
+    response: Response,
+    idempotency_key: Annotated[
+        IdempotencyKey | None,
+        Header(alias="Idempotency-Key", description="Required; a missing header answers 400"),
+    ] = None,
+) -> ReservationResponse:
+    """Hold tickets for 10 minutes, or until the event starts if that is sooner."""
+    if idempotency_key is None:
+        raise IdempotencyKeyRequired()
+    lines = tuple(ReservationLine(item.ticket_type_id, item.quantity) for item in body.items)
+    details = await service.execute(
+        caller.user, ReservationRequest(body.event_id, lines, idempotency_key)
+    )
+    if details.replayed:
+        response.status_code = status.HTTP_200_OK
+    return reservation_response(details)
+
+
+@router.get(
+    "/{reservation_id}",
+    response_model=ReservationResponse,
+    status_code=status.HTTP_200_OK,
+    responses=problems(*CALLER, 404, 422),
+)
+async def get_reservation(
+    caller: ReadingCaller,
+    reservation_id: uuid.UUID,
+    service: Annotated[GetReservation, Depends(deps.get_reservation)],
+) -> ReservationResponse:
+    return reservation_response(await service.execute(caller.user.id, reservation_id))

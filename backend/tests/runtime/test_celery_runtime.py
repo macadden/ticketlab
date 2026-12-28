@@ -1,7 +1,7 @@
 """Guard R-01 (docs/spec/13-runtime.md): Celery tasks register, route and resolve their hints.
 
-The real prefork worker run is tests/integration/test_worker_noop.py (noop, ADR 0011); the
-spec's expire_reservation no-op run is added with that task on Day 3.
+The real prefork worker runs are tests/integration/test_worker_noop.py (noop, ADR 0011) and
+test_expiry_worker.py (expire_reservation).
 """
 
 import inspect
@@ -14,7 +14,7 @@ from tests.factories import set_required_env
 pytestmark = pytest.mark.runtime
 
 # Mirrors the rows of the Tasks table in docs/spec/05-async.md implemented so far.
-SPEC_TASKS = {"noop": "default"}
+SPEC_TASKS = {"noop": "default", "expire_reservation": "default"}
 
 
 @pytest.fixture(autouse=True)
