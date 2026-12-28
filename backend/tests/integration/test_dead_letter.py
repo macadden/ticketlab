@@ -3,54 +3,28 @@
 A real prefork worker in the production image, with a test-only task module mounted into it.
 """
 
-import json
 from collections.abc import Iterator
-from pathlib import Path
 from typing import Any
 
 import pytest
 from kombu import Connection
 from testcontainers.core.container import DockerContainer
-from testcontainers.core.wait_strategies import LogMessageWaitStrategy
 
 from app.domain.ids import new_id
 from app.infrastructure.broker import broker_url
 from app.infrastructure.celery_config import create_producer_app
 from tests.containers import wait_until
 from tests.integration.conftest import Stack
+from tests.integration.workers import log_lines, output, running_worker
 
-PROBE_DIR = Path(__file__).parent / "worker_probe"
 TASK = "probe_always_failing"
 
 
 @pytest.fixture
 def worker(stack: Stack, backend_image: str) -> Iterator[DockerContainer]:
-    container = (
-        DockerContainer(backend_image)
-        .with_network(stack.network)
-        .with_volume_mapping(str(PROBE_DIR), "/probe", "ro")
-        .with_env("PYTHONPATH", "/probe")
-        .with_env("TICKETLAB_LOG_FORMAT", "json")
-        .with_env("TICKETLAB_SERVICE_NAME", "worker-default")
-    )
-    for name, value in stack.container_env().items():
-        container = container.with_env(name, value)
-    container = container.with_command(
-        "celery -A app.worker.celery_app worker --include probe_tasks --pool prefork"
-        " --concurrency 1 -Q default --loglevel INFO"
-    ).waiting_for(LogMessageWaitStrategy(" ready."))
-    with container:
+    env = stack.container_env()
+    with running_worker(backend_image, env, network=stack.network, probe_tasks=True) as container:
         yield container
-
-
-def _output(container: DockerContainer) -> str:
-    stdout, stderr = container.get_logs()
-    return (stdout + stderr).decode(errors="replace")
-
-
-def _lines(container: DockerContainer) -> list[dict[str, Any]]:
-    text = _output(container)
-    return [json.loads(line) for line in text.splitlines() if line.startswith("{")]
 
 
 def _dead_letters(stack: Stack) -> list[Any]:
@@ -75,18 +49,18 @@ def test_a_task_out_of_retries_is_dead_lettered_and_logged_once(
     producer.close()
 
     def failed() -> bool:
-        return any(line["event"] == "task.failed" for line in _lines(worker))
+        return any(line["event"] == "task.failed" for line in log_lines(worker))
 
     wait_until(failed, "task.failed", timeout_s=30)
     letters: list[Any] = []
     wait_until(lambda: bool(letters.extend(_dead_letters(stack)) or letters), "dead letter")
 
-    lines = _lines(worker)
+    lines = log_lines(worker)
     [retry] = [line for line in lines if line["event"] == "task.retry_scheduled"]
     # Exactly one line at ERROR or above in the whole log: Celery's own copy is dropped.
     [failure] = [line for line in lines if line["level"] in {"error", "critical"}]
     assert failure["event"] == "task.failed"
-    plain = [line for line in _output(worker).splitlines() if not line.startswith("{")]
+    plain = [line for line in output(worker).splitlines() if not line.startswith("{")]
     assert not [line for line in plain if "Traceback" in line]
     assert (retry["level"], retry["outcome"], retry["countdown_s"]) == ("warning", "failure", 1)
     assert (retry["attempt"], failure["attempt"]) == (1, 2)

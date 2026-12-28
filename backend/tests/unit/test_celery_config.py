@@ -12,6 +12,7 @@ from app.infrastructure.celery_config import (
     dead_letter_queue,
     producer_config,
     task_queues,
+    wait_queues,
     worker_config,
 )
 from tests.factories import make_settings
@@ -90,6 +91,15 @@ def test_every_work_queue_dead_letters_to_dlx() -> None:
     for queue in queues:
         assert queue.durable
         assert queue.queue_arguments == {"x-dead-letter-exchange": "dlx"}
+
+
+def test_the_wait_queues_return_to_default_after_one_ttl() -> None:
+    # Exact values: tests shorten the TTL with a broker policy, which would hide a wrong one.
+    to_default = {"x-dead-letter-exchange": "", "x-dead-letter-routing-key": "default"}
+    assert [(queue.name, queue.durable, queue.queue_arguments) for queue in wait_queues()] == [
+        ("expiry_wait", True, {"x-message-ttl": 601_000, **to_default}),
+        ("expiry_tick", True, {"x-message-ttl": 30_000, **to_default}),
+    ]
 
 
 def test_the_dead_letter_queue_takes_everything_from_dlx() -> None:

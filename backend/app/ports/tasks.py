@@ -15,5 +15,8 @@ class TaskDispatcher(Protocol):
     """
 
     async def expire_reservation(self, reservation_id: uuid.UUID, *, delay: timedelta) -> None:
-        """Run expire_reservation once `delay` has passed."""
+        """Run expire_reservation once `delay` has passed, or earlier: the task sends itself again.
+
+        With a healthy broker the last run comes at most about 31 s after `delay` (ADR 0016).
+        """
         ...

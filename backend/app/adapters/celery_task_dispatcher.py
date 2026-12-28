@@ -1,4 +1,4 @@
-"""TaskDispatcher over Celery and RabbitMQ (docs/spec/05-async.md, "Publishing"; ADR 0015).
+"""TaskDispatcher over Celery and RabbitMQ (docs/spec/05-async.md, "Publishing"; ADR 0015, 0016).
 
 One adapter for both runtimes. It publishes by task name, so it never imports app.worker.
 """
@@ -15,14 +15,19 @@ import amqp.exceptions
 import kombu.exceptions
 import structlog
 from celery import Celery
-from kombu import pools
+from kombu import Queue, pools
 from kombu.resource import Resource
 
+from app.domain.reservations import HOLD_DURATION
 from app.infrastructure.celery_config import (
     BROKER_POOL_LIMIT,
     CORRELATION_HEADER,
+    DEFAULT_QUEUE,
     EXPIRE_RESERVATION,
+    EXPIRY_TICK,
     PRODUCER_TIMEOUT_S,
+    task_queues,
+    wait_queues,
 )
 from app.ports.errors import DependencyUnavailable
 
@@ -30,6 +35,8 @@ from app.ports.errors import DependencyUnavailable
 # acts on a publish still waiting for a thread.
 PUBLISH_TIMEOUT_S = 5.0
 CLOSE_TIMEOUT_S = 2.0
+
+[_DEFAULT] = [queue for queue in task_queues() if queue.name == DEFAULT_QUEUE]
 
 _BROKER_ERRORS = (
     kombu.exceptions.KombuError,
@@ -44,6 +51,14 @@ def _correlation_headers() -> dict[str, str]:
     context = structlog.contextvars.get_contextvars()
     correlation_id = context.get("correlation_id") or context.get("request_id")
     return {} if correlation_id is None else {CORRELATION_HEADER: str(correlation_id)}
+
+
+def _expiry_queue(delay: timedelta) -> Queue:
+    """Where a message waits before expire_reservation runs; the task sends early ones again."""
+    full_hold, tick = wait_queues()
+    if delay <= timedelta(0):
+        return _DEFAULT
+    return full_hold if delay > HOLD_DURATION - EXPIRY_TICK else tick
 
 
 class CeleryTaskDispatcher:
@@ -62,14 +77,18 @@ class CeleryTaskDispatcher:
         self._executor = ThreadPoolExecutor(BROKER_POOL_LIMIT, thread_name_prefix="publish")
 
     async def expire_reservation(self, reservation_id: uuid.UUID, *, delay: timedelta) -> None:
-        await self._publish(EXPIRE_RESERVATION, str(reservation_id), delay=delay)
+        await self._publish(EXPIRE_RESERVATION, str(reservation_id), queue=_expiry_queue(delay))
 
-    async def _publish(self, name: str, *args: str, delay: timedelta) -> None:
+    async def _publish(self, name: str, *args: str, queue: Queue) -> None:
         send = partial(
             self._app.send_task,
             name,
             args=args,
-            countdown=max(0.0, delay.total_seconds()),
+            # Never a countdown here: the worker would hold the message until it is due (ADR 0016).
+            # The object, not its name: wait queues are not in task_queues (stubs expect a name).
+            queue=queue,  # type: ignore[arg-type]
+            # `default` too: a wait queue whose target is missing drops its messages silently.
+            declare=[_DEFAULT, queue],
             # Read here: run_in_executor does not copy the context variables to its thread.
             headers=_correlation_headers(),
             ignore_result=True,

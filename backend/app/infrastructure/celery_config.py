@@ -1,15 +1,17 @@
 """Queues, routing and configuration shared by the Celery worker and the producer.
 
-docs/spec/05-async.md is the reference and ADR 0015 the decision. Both sides declare a queue with
-the same arguments because both read them here: RabbitMQ refuses to redeclare it otherwise
+docs/spec/05-async.md is the reference; ADR 0015 and 0016 the decisions. Both sides declare a queue
+with the same arguments because both read them here: RabbitMQ refuses to redeclare it otherwise
 (406 PRECONDITION_FAILED).
 """
 
+from datetime import timedelta
 from typing import Any
 
 from celery import Celery
 from kombu import Exchange, Queue
 
+from app.domain.reservations import HOLD_DURATION
 from app.infrastructure.broker import broker_url, result_backend_url
 from app.infrastructure.settings import Settings
 
@@ -24,6 +26,19 @@ TASK_ROUTES = {
     "noop": {"queue": DEFAULT_QUEUE},
     EXPIRE_RESERVATION: {"queue": DEFAULT_QUEUE},
 }
+
+# The longest countdown, ETA or retry wait on a work queue. The worker keeps such a message
+# unacknowledged until it is due, and RabbitMQ 4 no longer lets Celery raise the prefetch for it, so
+# each one takes a process out of service. Longer waits use a wait queue (ADR 0016).
+MAX_COUNTDOWN_S = 16
+
+# No worker consumes these: a message waits its queue's TTL and then goes to `default`. One TTL per
+# queue, because RabbitMQ only expires messages at the head.
+EXPIRY_WAIT_QUEUE = "expiry_wait"
+EXPIRY_TICK_QUEUE = "expiry_tick"
+EXPIRY_TICK = timedelta(seconds=30)
+# One second more than a full hold, so its message does not arrive early.
+EXPIRY_WAIT = HOLD_DURATION + timedelta(seconds=1)
 
 # Not `correlation_id`: Celery hides a header with that name behind its own task id, and a retry
 # drops it (14-logging.md, "Correlation").
@@ -55,6 +70,28 @@ def task_queues() -> tuple[Queue, ...]:
 def dead_letter_queue() -> Queue:
     exchange = Exchange(DEAD_LETTER_EXCHANGE, type="fanout", durable=True)
     return Queue(DEAD_LETTER_QUEUE, exchange=exchange, durable=True)
+
+
+def _wait_queue(name: str, ttl: timedelta) -> Queue:
+    return Queue(
+        name,
+        durable=True,
+        queue_arguments={
+            "x-message-ttl": int(ttl.total_seconds() * 1000),
+            # The default exchange routes by queue name. Without the key the message would return
+            # to its own queue, and RabbitMQ drops it as a cycle.
+            "x-dead-letter-exchange": "",
+            "x-dead-letter-routing-key": DEFAULT_QUEUE,
+        },
+    )
+
+
+def wait_queues() -> tuple[Queue, Queue]:
+    """expiry_wait and expiry_tick. Never in `task_queues`: a worker without -Q consumes those."""
+    return (
+        _wait_queue(EXPIRY_WAIT_QUEUE, EXPIRY_WAIT),
+        _wait_queue(EXPIRY_TICK_QUEUE, EXPIRY_TICK),
+    )
 
 
 def _common_config(settings: Settings) -> dict[str, Any]:

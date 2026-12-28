@@ -1,15 +1,17 @@
 """TaskDispatcher contract: the Celery adapter (both runtimes) and the in-memory fake agree."""
 
+import contextlib
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 
 import pytest
+from amqp.exceptions import NotFound
 
 from app.adapters.celery_task_dispatcher import CeleryTaskDispatcher
 from app.domain.ids import new_id
-from app.infrastructure.celery_config import create_producer_app
+from app.infrastructure.celery_config import create_producer_app, wait_queues
 from app.ports.errors import DependencyUnavailable
 from app.ports.tasks import TaskDispatcher
 from tests.containers import RabbitServer, rabbitmq_server
@@ -32,17 +34,19 @@ def broker() -> Iterator[RabbitServer]:
         yield server
 
 
-def _read_queue(broker: RabbitServer) -> list[Message]:
+def _read_queues(broker: RabbitServer) -> list[Message]:
+    """What was published, with the time its queue makes it wait."""
+    waits = {queue.name: queue.queue_arguments["x-message-ttl"] for queue in wait_queues()}
     found: list[Message] = []
     with broker.connection() as connection:
-        queue = connection.channel()
-        while (message := queue.basic_get("default", no_ack=True)) is not None:
-            headers = message.headers
-            delay = timedelta(0)
-            if headers["eta"] is not None:
-                delay = datetime.fromisoformat(headers["eta"]) - datetime.now(UTC)
-            args = connection.channel().message_to_python(message).payload[0]
-            found.append((headers["task"], args, delay))
+        channel = connection.channel()
+        for name, ttl_ms in {"default": 0, **waits}.items():
+            with contextlib.suppress(NotFound):
+                while (message := connection.channel().basic_get(name, no_ack=True)) is not None:
+                    assert message.headers["eta"] is None  # the worker would hold it (ADR 0016)
+                    args = channel.message_to_python(message).payload[0]
+                    delay = timedelta(milliseconds=ttl_ms)
+                    found.append((message.headers["task"], args, delay))
     return found
 
 
@@ -60,7 +64,7 @@ async def case(request: pytest.FixtureRequest) -> AsyncIterator[Case]:
     broker: RabbitServer = request.getfixturevalue("broker")
     working = CeleryTaskDispatcher(create_producer_app(broker.settings))
     unreachable = CeleryTaskDispatcher(create_producer_app(make_settings("local")))
-    yield Case(working, unreachable, lambda: _read_queue(broker))
+    yield Case(working, unreachable, lambda: _read_queues(broker))
     await working.aclose()
     await unreachable.aclose()
 
