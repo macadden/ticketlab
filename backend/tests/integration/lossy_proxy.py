@@ -1,7 +1,8 @@
 """A TCP proxy that loses the server's answer to one chosen message.
 
 The server receives and executes the message; the client never learns about it. That is the case no
-mock reproduces faithfully: the change is applied and the caller sees an error.
+mock reproduces faithfully: the change is applied and the caller sees an error. With
+`deliver=False` the message itself is lost: the same error, and nothing applied.
 """
 
 import asyncio
@@ -15,15 +16,17 @@ class LossyProxy:
         self._target = (host, port)
         self._needles: list[bytes] = []
         self._cut = True
+        self._deliver = True
         self.port = 0
         self.lost = asyncio.Event()
 
-    def lose_answer_after(self, *needles: bytes, cut: bool = True) -> None:
+    def lose_answer_after(self, *needles: bytes, cut: bool = True, deliver: bool = True) -> None:
         """Lose the answer to the message with the last needle, once the others passed in order.
 
-        `cut` closes the connection; otherwise the client is left waiting.
+        `cut` closes the connection; otherwise the client is left waiting. Without `deliver` the
+        server never receives the message.
         """
-        self._needles, self._cut = list(needles), cut
+        self._needles, self._cut, self._deliver = list(needles), cut, deliver
         self.lost.clear()
 
     def _is_the_one(self, data: bytes) -> bool:
@@ -41,6 +44,11 @@ class LossyProxy:
             nonlocal losing
             while data := await reader.read(65536):
                 losing = losing or self._is_the_one(data)
+                if losing and not self._deliver:
+                    self.lost.set()
+                    if self._cut:
+                        return
+                    continue
                 up_writer.write(data)
                 await up_writer.drain()
 
@@ -66,9 +74,13 @@ class LossyProxy:
 
 
 @asynccontextmanager
-async def lossy_proxy(host: str, port: int) -> AsyncIterator[LossyProxy]:
+async def lossy_proxy(
+    host: str, port: int, *, bind: str = "127.0.0.1"
+) -> AsyncIterator[LossyProxy]:
+    """`bind` is only for a client in a container, which cannot reach the host's loopback. On
+    Linux that traffic enters through the host's firewall, which has to allow it."""
     proxy = LossyProxy(host, port)
-    server = await asyncio.start_server(proxy.handle, "127.0.0.1", 0)
+    server = await asyncio.start_server(proxy.handle, bind, 0)
     proxy.port = server.sockets[0].getsockname()[1]
     try:
         yield proxy

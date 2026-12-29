@@ -15,6 +15,7 @@ from app.domain.principal import Principal
 from app.domain.users import User
 from app.ports.audit import AuditTrail
 from app.ports.persistence import Transactions
+from app.services.changes import audited_change
 
 # An email reaches a log only as the start of its keyed hash (14-logging.md).
 _LOGGED_IDENTITY_CHARS = 12
@@ -32,8 +33,9 @@ class ResolveCaller:
 
     async def execute(self, principal: Principal) -> User:
         issuer, subject = principal.issuer, principal.subject
+        subject_ref = subject_hash(self._pepper, issuer, subject)
         provisioned = False
-        async with self._transactions() as uow:
+        async with audited_change(self._transactions, self._audit_trail) as (uow, change):
             user = await uow.users.by_subject(issuer, subject)
             if user is None:
                 new_user = User(
@@ -45,38 +47,45 @@ class ResolveCaller:
                 if provisioned:
                     user = new_user
                     await uow.users.link_door_staff(user)
+                    # The caller is not bound to the logging context yet, so the event names it.
+                    change.stores(
+                        AuditEvent(
+                            event=AuditAction.USER_PROVISIONED,
+                            operation=Operation.USER_PROVISION,
+                            outcome=Outcome.SUCCESS,
+                            actor_type=ActorType.BUYER,
+                            actor_id=user.id,
+                            resource_type=ResourceType.USER,
+                            resource_id=user.id,
+                            fields={"subject_hash": subject_ref},
+                        )
+                    )
                 else:
                     # Either a concurrent first request of this caller won (its row is visible
                     # now), or the email or identity belongs to somebody else.
                     user = await uow.users.by_subject(issuer, subject)
-        subject_ref = subject_hash(self._pepper, issuer, subject)
         if user is None:
             # S-28: never link accounts by email; an administrator resolves it by hand.
             identity = identity_hash(self._pepper, principal.email)[:_LOGGED_IDENTITY_CHARS]
             raise IdentityConflict(
                 log_context={"subject_hash": subject_ref, "identity_hash": identity}
             )
-        if provisioned:
-            self._record(AuditAction.USER_PROVISIONED, Outcome.SUCCESS, user, subject_ref)
-        elif user.email != principal.email:
+        if not provisioned and user.email != principal.email:
             # The stored email and identity_hash are kept: limits never move with an email change.
-            self._record(AuditAction.USER_EMAIL_MISMATCH, Outcome.FAILURE, user, subject_ref)
-        return user
-
-    def _record(self, event: AuditAction, outcome: Outcome, user: User, subject_ref: str) -> None:
-        self._audit_trail.record(
-            AuditEvent(
-                event=event,
-                operation=Operation.USER_PROVISION,
-                outcome=outcome,
-                level="info" if outcome is Outcome.SUCCESS else "warning",
-                actor_type=ActorType.BUYER,
-                actor_id=user.id,
-                resource_type=ResourceType.USER,
-                resource_id=user.id,
-                fields={"subject_hash": subject_ref},
+            self._audit_trail.record(
+                AuditEvent(
+                    event=AuditAction.USER_EMAIL_MISMATCH,
+                    operation=Operation.USER_PROVISION,
+                    outcome=Outcome.FAILURE,
+                    level="warning",
+                    actor_type=ActorType.BUYER,
+                    actor_id=user.id,
+                    resource_type=ResourceType.USER,
+                    resource_id=user.id,
+                    fields={"subject_hash": subject_ref},
+                )
             )
-        )
+        return user
 
 
 class CompleteDoorAssignments:

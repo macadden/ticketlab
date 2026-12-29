@@ -54,7 +54,9 @@ own stable `code`; nothing internal ever reaches the client. The wire format sum
    `dni_already_bound`); an unmapped integrity error is a bug and becomes `internal_error`.
 7. **Handle or raise, never both, never swallow.** No bare `except`, no `except Exception: pass`,
    no `except` that returns a default value for a security decision (CWE-390). Catch the narrowest
-   type; re-raise with `raise ... from exc` to keep the cause for the logs.
+   type; re-raise with `raise ... from exc` to keep the cause for the logs. The one exception is
+   `commit.outcome_unknown`, which is recorded while the error or the cancellation goes on
+   (`14-logging.md`, "Log once").
 8. **One last-resort handler per process** (ASVS 16.5.4): the generic API handler, Celery's
    `task_failure` signal and the Lambda wrapper. They log the full error once and return or record
    a generic outcome; the process keeps running.
@@ -117,7 +119,9 @@ SQLSTATE of class 08, 57 or 58 at that point leaves the change stored or not. An
 statement, `57014` (`statement_timeout`) and a lost connection included, stored nothing and is a plain
 `DependencyUnavailable`; so is a COMMIT refused with class 53. Every use case gets it, because they
 share `SqlTransactions`. A caller must not undo what it did outside the transaction. The client sees
-the same 503; `exc_type` in the log tells them apart.
+the same 503; `exc_type` in the log tells them apart. When the transaction had something to store,
+`audited_change` also records `commit.outcome_unknown` (`14-logging.md`), and does the same when the
+request is cancelled during COMMIT.
 
 `InvalidReservationTransition` (raised by `Reservation`) is a `Conflict` with code
 `reservation_not_held`. Any other exception is `internal_error`.
@@ -228,7 +232,7 @@ X-Request-ID: 019a4b7e-6c1d-7f3a-9b2e-5d8c4a1f0e77
 | `AccessError` | From class attributes | Its security event at WARNING (`authz.denied`, `rate_limit.exceeded`, ...); `auth.token_rejected` level per `14-logging.md` |
 | `RequestValidationError` | `validation_error` | `input.validation_failed` at INFO, field names only |
 | Starlette `HTTPException` 404 / 405, JSON decode errors, body size, media type | `not_found`, `method_not_allowed`, `malformed_request`, `payload_too_large`, `unsupported_media_type` | Access line only |
-| `DependencyUnavailable` | `service_unavailable` | `dependency.unavailable` at ERROR, no stack trace |
+| `DependencyUnavailable` | `service_unavailable` | `dependency.unavailable` at ERROR, no stack trace. For `CommitOutcomeUnknown` the service has also recorded `commit.outcome_unknown` if there was a change to store |
 | `TransactionAborted` | `internal_error`, never retried by the API | `error.unhandled` at ERROR with stack trace (redacted) |
 | Any other `Exception` | `internal_error` | `error.unhandled` at ERROR with stack trace (redacted) |
 
@@ -246,6 +250,8 @@ through the same shared function (`error_response`). `BodyGuardMiddleware` answe
 before routing. An `HTTPException` with any status not listed above is a bug and becomes
 `internal_error`.
 Each handled error produces exactly one log line at WARNING or above, plus the access line.
+`commit.outcome_unknown` does not break this rule: it is the audit event of the change, in place of
+its success event, and the error still has its one line.
 
 Ownership failures answer 404, but the service still knows the object exists, so it records
 `authz.denied` (`reason=not_owner`) for enumeration detection.
@@ -255,7 +261,7 @@ Ownership failures answer 404, but the service still knows the object exists, so
 | Raised in the task | Result | Logged as |
 | --- | --- | --- |
 | `DomainError`, `AccessError` | Business outcome recorded; task ends normally, no retry | The audit event (`payment.mismatch`, `payment.unknown`, ...) |
-| `retryable=True` (`DependencyUnavailable`, `TransactionAborted`) and the transient driver errors listed per task | `autoretry_for`, `retry_backoff=True`, `retry_backoff_max=MAX_COUNTDOWN_S`, `retry_jitter=True`, `max_retries` from `05-async.md` | `task.retry_scheduled` at WARNING |
+| `retryable=True` (`DependencyUnavailable`, `TransactionAborted`) and the transient driver errors listed per task | `autoretry_for`, `retry_backoff=True`, `retry_backoff_max=MAX_COUNTDOWN_S`, `retry_jitter=True`, `max_retries` from `05-async.md` | `task.retry_scheduled` at WARNING; its `outcome=failure` is about the attempt of the task. After an unknown COMMIT the audit event is `commit.outcome_unknown`, and if the change was stored the retry ends as `task.noop` with the same `correlation_id` |
 | Out of retries, or any other exception | Message rejected without requeue → `dlx` → `dead_letter`; on `periodic`, which has no dead-letter exchange, it is dropped (ADR 0018) | `task.failed` at ERROR with stack trace (Celery `task_failure` signal) |
 
 PostgreSQL aborts a transaction with SQLSTATE `40P01` (`deadlock_detected`) or `40001`

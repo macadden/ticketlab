@@ -48,6 +48,7 @@ from app.ports.failures import FailureLog
 from app.ports.persistence import Transactions, UnitOfWork
 from app.ports.stock import StockCounter, StockReply
 from app.ports.tasks import TaskDispatcher
+from app.services.changes import audited_change
 from app.services.guards import ReservationGuard
 
 type Clock = Callable[[], datetime]
@@ -112,8 +113,22 @@ class ReserveTickets:
         await self._take(sellable.id, units)
         commit_pending = False
         try:
-            async with self._transactions() as uow:
+            async with audited_change(self._transactions, self._audit_trail) as (uow, change):
                 reservation, replayed = await self._hold(uow, buyer, sellable, request, fingerprint)
+                if not replayed:
+                    change.stores(
+                        AuditEvent(
+                            event=AuditAction.RESERVATION_CREATED,
+                            operation=Operation.RESERVATION_CREATE,
+                            outcome=Outcome.SUCCESS,
+                            resource_type=ResourceType.RESERVATION,
+                            resource_id=reservation.id,
+                            fields={
+                                "quantity": reservation.units,
+                                "total_cents": reservation.total_cents,
+                            },
+                        )
+                    )
                 commit_pending = True
         except CommitOutcomeUnknown:
             raise  # it may be stored: the units stay taken
@@ -126,16 +141,6 @@ class ReserveTickets:
             await self._give_back(units)
             return self._replay(reservation, fingerprint, ticket_types)
 
-        self._audit_trail.record(
-            AuditEvent(
-                event=AuditAction.RESERVATION_CREATED,
-                operation=Operation.RESERVATION_CREATE,
-                outcome=Outcome.SUCCESS,
-                resource_type=ResourceType.RESERVATION,
-                resource_id=reservation.id,
-                fields={"quantity": reservation.units, "total_cents": reservation.total_cents},
-            )
-        )
         try:
             delay = reservation.expires_at - self._clock()
             await self._tasks.expire_reservation(reservation.id, delay=delay)
@@ -330,7 +335,7 @@ class CancelReservation:
     async def execute(self, buyer: User, reservation_id: uuid.UUID) -> None:
         """Repeating it on a cancelled reservation does nothing: a client that got a 503 may have
         cancelled it already. After an unknown COMMIT nothing below runs (15-errors.md)."""
-        async with self._transactions() as uow:
+        async with audited_change(self._transactions, self._audit_trail) as (uow, change):
             # Without a lock first, so nobody can hold somebody else's row. The owner never changes.
             found = await uow.reservations.get(reservation_id)
             _owned(found, buyer.id, Operation.RESERVATION_CANCEL, self._audit_trail)
@@ -343,15 +348,15 @@ class CancelReservation:
             await uow.reservations.save_status(reservation)
             for item in reservation.items:  # in ticket_type_id order
                 await uow.events.release_units(item.ticket_type_id, item.quantity)
-        self._audit_trail.record(
-            AuditEvent(
-                event=AuditAction.RESERVATION_CANCELLED,
-                operation=Operation.RESERVATION_CANCEL,
-                outcome=Outcome.SUCCESS,
-                resource_type=ResourceType.RESERVATION,
-                resource_id=reservation.id,
+            change.stores(
+                AuditEvent(
+                    event=AuditAction.RESERVATION_CANCELLED,
+                    operation=Operation.RESERVATION_CANCEL,
+                    outcome=Outcome.SUCCESS,
+                    resource_type=ResourceType.RESERVATION,
+                    resource_id=reservation.id,
+                )
             )
-        )
         await self._abandoned.settle(reservation, buyer.identity_hash)
 
 
@@ -376,7 +381,7 @@ class ExpireReservation:
 
     async def execute(self, reservation_id: uuid.UUID) -> bool:
         """True when it expired the reservation, False when there was nothing to do."""
-        async with self._transactions() as uow:
+        async with audited_change(self._transactions, self._audit_trail) as (uow, change):
             reservation = await uow.reservations.get_for_update(reservation_id)
             if reservation is None or reservation.status is not ReservationStatus.HELD:
                 return False
@@ -389,22 +394,22 @@ class ExpireReservation:
                     await uow.events.release_units(item.ticket_type_id, item.quantity)
                 await uow.outbox.add(reservation_expired(reservation))
                 identity_hash = await uow.users.identity_hash(reservation.buyer_id)
+                change.stores(
+                    AuditEvent(
+                        event=AuditAction.RESERVATION_EXPIRED,
+                        operation=Operation.RESERVATION_EXPIRE,
+                        outcome=Outcome.SUCCESS,
+                        actor_type=ActorType.SYSTEM,
+                        resource_type=ResourceType.RESERVATION,
+                        resource_id=reservation.id,
+                    )
+                )
         if not overdue:
             # A hold that ends when its event starts comes here every 30 s until due (ADR 0016).
             # Outside the transaction: a slow broker must not hold the row lock. If the broker is
             # down the task itself is retried.
             await self._tasks.expire_reservation(reservation.id, delay=reservation.expires_at - now)
             return False
-        self._audit_trail.record(
-            AuditEvent(
-                event=AuditAction.RESERVATION_EXPIRED,
-                operation=Operation.RESERVATION_EXPIRE,
-                outcome=Outcome.SUCCESS,
-                actor_type=ActorType.SYSTEM,
-                resource_type=ResourceType.RESERVATION,
-                resource_id=reservation.id,
-            )
-        )
         # A retry would find it EXPIRED and do nothing, so a failure here is not raised.
         await self._abandoned.settle(reservation, identity_hash)
         return True

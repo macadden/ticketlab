@@ -16,10 +16,10 @@ Controls: S-16, S-26, S-27 in `11-security.md`. Logs, event names, error titles 
 - Use `structlog` (`log = structlog.get_logger(__name__)`) in the backend and the standard `logging` module with `extra={...}` in Lambdas. Never `print`, never `logging.basicConfig` outside `app/infrastructure/logging/`.
 - The first argument is a constant event name from the catalogue (`LogEvent` or `AuditAction`). Values go in keyword fields; no f-strings, `%` or `.format()` in logger calls.
 - Only keys from the line schema or declared for the event. Add a new event or key to `14-logging.md` and to `app/infrastructure/logging/events.py` in the same change.
-- Every successful state change logs its "OK" audit event (`outcome="success"`); every refused security-relevant action logs its failure event (`outcome="failure"`); every unexpected error logs once at ERROR with the stack (`outcome="error"`).
+- Every successful state change logs its "OK" audit event (`outcome="success"`); every refused security-relevant action logs its failure event (`outcome="failure"`); every unexpected error logs once at ERROR with the stack (`outcome="error"`). A change whose COMMIT was never answered is `commit.outcome_unknown` (`outcome="unknown"`), never a success or a failure.
 - Levels: client mistakes and business refusals are INFO; suspected abuse, retries and degradation are WARNING; unexpected failures are ERROR; broken invariants are CRITICAL. A 4xx is never ERROR.
 - Audit through the injected `AuditTrail` port, never by writing to `ticketlab.audit` directly from services. `app/domain/` never logs.
-- Log once, where the outcome is decided. Never log and re-raise. `log.exception` only in the last-resort handlers.
+- Log once, where the outcome is decided. Never log and re-raise; the only exception is `commit.outcome_unknown`, recorded by `audited_change`. `log.exception` only in the last-resort handlers.
 - Never log: tokens of any kind, `jti`, `Authorization`, presigned URLs or policies, signatures, secrets, `X-Origin-Verify`, request or response bodies, query strings, emails, names, user-written text, `raw_payload`, driver exception messages. IP, JA4, payment fingerprint and `Idempotency-Key` only as keyed hashes (`ip_hash`, ...).
 - Access logs use the route template, never the raw path (`/door-staff/{email}` carries an email).
 - Identity: `actor_id` is always `users.id`; the token's `iss`/`sub` appear only as `subject_hash` (S-28).

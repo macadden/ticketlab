@@ -3,7 +3,8 @@
 `Transactions` opens one transaction per use case: it commits when the block ends and rolls back on
 any exception. Implementations translate driver errors into DependencyUnavailable or
 TransactionAborted and, once COMMIT was sent, CommitOutcomeUnknown (15-errors.md, principle 6).
-Audit events are recorded after the block, once the change is committed.
+A transaction that writes is opened through app/services/changes.py, which records its audit event
+once the outcome of the COMMIT is known, or known to be unknown.
 """
 
 import uuid

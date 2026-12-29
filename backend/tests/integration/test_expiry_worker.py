@@ -13,6 +13,7 @@ from app.domain.reservations import HOLD_DURATION
 from tests.containers import RabbitServer, rabbitmq_server
 from tests.integration.box_office import eventually, now, open_box_office
 from tests.integration.conftest import Api, Stack, random_peer, running_api
+from tests.integration.lossy_proxy import LossyProxy, lossy_proxy
 from tests.integration.workers import broker_env, log_lines, running_worker
 
 
@@ -163,3 +164,69 @@ async def test_a_hold_that_ticks_through_a_memory_alarm_expires_once(
     queues = broker.ctl("list_queues", "--vhost", "ticketlab", "name", "messages")
     assert dict(line.split() for line in queues.splitlines()[1:])["dead_letter"] == "0"
     assert log_lines(own_worker, event="task.failed") == []
+
+
+@pytest.fixture
+async def database_proxy(migrated_stack: Stack) -> AsyncIterator[LossyProxy]:
+    settings = migrated_stack.settings
+    # Not on the loopback: the worker's container has to reach it.
+    async with lossy_proxy(settings.db_host, settings.db_port, bind="0.0.0.0") as proxy:
+        yield proxy
+
+
+@pytest.fixture
+def flaky_worker(
+    migrated_stack: Stack, broker: RabbitServer, backend_image: str, database_proxy: LossyProxy
+) -> Iterator[DockerContainer]:
+    env = migrated_stack.container_env() | broker_env(broker)
+    env["TICKETLAB_DB_HOST"] = "host.docker.internal"
+    env["TICKETLAB_DB_PORT"] = str(database_proxy.port)
+    with running_worker(backend_image, env, network=migrated_stack.network) as container:
+        yield container
+
+
+@pytest.mark.logging
+async def test_an_expiry_with_an_unknown_commit_is_linked_to_its_retry(
+    own_api: Api,
+    migrated_stack: Stack,
+    database_proxy: LossyProxy,
+    flaky_worker: DockerContainer,
+) -> None:
+    api, worker = own_api, flaky_worker
+    async with open_box_office(migrated_stack.settings) as office:
+        event_id, [ticket] = await office.event(10, starts_at=now() + timedelta(seconds=5))
+        database_proxy.lose_answer_after(b"INSERT INTO outbox_events", b"COMMIT")
+        created = await api.client.post(
+            "/api/v1/reservations",
+            json={
+                "event_id": str(event_id),
+                "items": [{"ticket_type_id": str(ticket), "quantity": 2}],
+            },
+            headers={**api.auth(f"{new_id()}@example.com"), "Idempotency-Key": "k"},
+        )
+        assert created.status_code == 201, created.text
+        reservation_id = created.json()["id"]
+        about_it = {"correlation_id": created.headers["X-Request-ID"]}
+
+        async def retried() -> bool:
+            return bool(log_lines(worker, event="task.noop", attempt=2, **about_it))
+
+        await eventually(retried, timeout_s=30, every_s=0.2)
+        # The first COMMIT was stored. Nobody knew, so the units wait for reconcile_stock.
+        assert await office.state(ticket) == (0, 8)
+        assert len(await office.expired_events(reservation_id)) == 1
+    [audited] = log_lines(worker, logger="ticketlab.audit", **about_it)
+    expected = {
+        "event": "commit.outcome_unknown",
+        "outcome": "unknown",
+        "level": "warning",
+        "action": "reservation.expire",
+        "actor_type": "system",
+        "resource_type": "reservation",
+        "resource_id": reservation_id,
+        "attempt": 1,
+    }
+    assert expected.items() <= audited.items()
+    [retry] = log_lines(worker, event="task.retry_scheduled", **about_it)
+    assert retry["exc_type"] == "CommitOutcomeUnknown"
+    assert log_lines(worker, event="reservation.expired", **about_it) == []

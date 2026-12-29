@@ -7,6 +7,7 @@ check and the limit of ten ticket types hold under concurrency.
 
 import uuid
 from collections.abc import Callable, Sequence
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -25,8 +26,9 @@ from app.domain.outbox import event_published, event_updated
 from app.ports.audit import AuditTrail
 from app.ports.errors import DependencyUnavailable
 from app.ports.failures import FailureLog
-from app.ports.persistence import Transactions
+from app.ports.persistence import Transactions, UnitOfWork
 from app.ports.stock import StockCounter
+from app.services.changes import Change, audited_change
 
 type Clock = Callable[[], datetime]
 
@@ -69,36 +71,40 @@ class _OrganizerUseCase:
         if event is None:
             raise NotFound()
         if event.organizer_id != organizer_id:
-            self._record(
-                AuditAction.AUTHZ_DENIED,
-                operation,
-                ResourceType.EVENT,
-                event.id,
-                denial=AuthzDenial.NOT_OWNER,
+            self._audit_trail.record(
+                AuditEvent(
+                    event=AuditAction.AUTHZ_DENIED,
+                    operation=operation,
+                    outcome=Outcome.FAILURE,
+                    level="warning",
+                    resource_type=ResourceType.EVENT,
+                    resource_id=event.id,
+                    reason=AuthzDenial.NOT_OWNER.value,
+                )
             )
             raise NotFound()
         return event
 
-    def _record(
-        self,
-        action: AuditAction,
-        operation: Operation,
-        resource_type: ResourceType,
-        resource_id: uuid.UUID,
-        *,
-        denial: AuthzDenial | None = None,
-    ) -> None:
-        self._audit_trail.record(
-            AuditEvent(
-                event=action,
-                operation=operation,
-                outcome=Outcome.SUCCESS if denial is None else Outcome.FAILURE,
-                level="info" if denial is None else "warning",
-                resource_type=resource_type,
-                resource_id=resource_id,
-                reason=None if denial is None else denial.value,
-            )
+    def _change(self) -> AbstractAsyncContextManager[tuple[UnitOfWork, Change]]:
+        return audited_change(self._transactions, self._audit_trail)
+
+
+def _stores(
+    change: Change,
+    action: AuditAction,
+    operation: Operation,
+    resource_type: ResourceType,
+    resource_id: uuid.UUID,
+) -> None:
+    change.stores(
+        AuditEvent(
+            event=action,
+            operation=operation,
+            outcome=Outcome.SUCCESS,
+            resource_type=resource_type,
+            resource_id=resource_id,
         )
+    )
 
 
 class CreateEvent(_OrganizerUseCase):
@@ -118,11 +124,15 @@ class CreateEvent(_OrganizerUseCase):
             starts_at=new.starts_at,
             on_sale_at=new.on_sale_at,
         )
-        async with self._transactions() as uow:
+        async with self._change() as (uow, change):
             await uow.events.add(event)
-        self._record(
-            AuditAction.EVENT_CREATED, Operation.EVENT_CREATE, ResourceType.EVENT, event.id
-        )
+            _stores(
+                change,
+                AuditAction.EVENT_CREATED,
+                Operation.EVENT_CREATE,
+                ResourceType.EVENT,
+                event.id,
+            )
         return EventWithTicketTypes(event, ())
 
 
@@ -134,7 +144,7 @@ class UpdateEvent(_OrganizerUseCase):
     async def execute(
         self, organizer_id: uuid.UUID, event_id: uuid.UUID, changes: EventChanges
     ) -> EventWithTicketTypes:
-        async with self._transactions() as uow:
+        async with self._change() as (uow, change):
             event = self._owned(
                 await uow.events.get_for_update(event_id), organizer_id, Operation.EVENT_UPDATE
             )
@@ -144,10 +154,13 @@ class UpdateEvent(_OrganizerUseCase):
                 await uow.events.save(event)
                 if event.status is EventStatus.PUBLISHED:
                     await uow.outbox.add(event_updated(event, ticket_types))
-        if changed:
-            self._record(
-                AuditAction.EVENT_UPDATED, Operation.EVENT_UPDATE, ResourceType.EVENT, event.id
-            )
+                _stores(
+                    change,
+                    AuditAction.EVENT_UPDATED,
+                    Operation.EVENT_UPDATE,
+                    ResourceType.EVENT,
+                    event.id,
+                )
         return EventWithTicketTypes(event, ticket_types)
 
 
@@ -168,7 +181,7 @@ class PublishEvent(_OrganizerUseCase):
         self._clock = clock
 
     async def execute(self, organizer_id: uuid.UUID, event_id: uuid.UUID) -> EventWithTicketTypes:
-        async with self._transactions() as uow:
+        async with self._change() as (uow, change):
             event = self._owned(
                 await uow.events.get_for_update(event_id), organizer_id, Operation.EVENT_PUBLISH
             )
@@ -176,9 +189,13 @@ class PublishEvent(_OrganizerUseCase):
             event.publish(len(ticket_types), self._clock())
             await uow.events.save(event)
             await uow.outbox.add(event_published(event, ticket_types))
-        self._record(
-            AuditAction.EVENT_PUBLISHED, Operation.EVENT_PUBLISH, ResourceType.EVENT, event.id
-        )
+            _stores(
+                change,
+                AuditAction.EVENT_PUBLISHED,
+                Operation.EVENT_PUBLISH,
+                ResourceType.EVENT,
+                event.id,
+            )
         try:
             await self._stock.initialise({t.id: t.available for t in ticket_types})
         except DependencyUnavailable as exc:
@@ -209,7 +226,7 @@ class AddTicketType(_OrganizerUseCase):
         self, organizer_id: uuid.UUID, event_id: uuid.UUID, new: NewTicketType
     ) -> TicketType:
         operation = Operation.TICKET_TYPE_CREATE
-        async with self._transactions() as uow:
+        async with self._change() as (uow, change):
             event = self._owned(await uow.events.get_for_update(event_id), organizer_id, operation)
             event.ensure_ticket_types_editable(operation)
             ensure_ticket_type_slot(len(await uow.events.ticket_types(event_id)))
@@ -221,9 +238,13 @@ class AddTicketType(_OrganizerUseCase):
                 capacity=new.capacity,
             )
             await uow.events.add_ticket_type(ticket_type)
-        self._record(
-            AuditAction.TICKET_TYPE_CREATED, operation, ResourceType.TICKET_TYPE, ticket_type.id
-        )
+            _stores(
+                change,
+                AuditAction.TICKET_TYPE_CREATED,
+                operation,
+                ResourceType.TICKET_TYPE,
+                ticket_type.id,
+            )
         return ticket_type
 
 
@@ -232,11 +253,15 @@ class DeleteTicketType(_OrganizerUseCase):
         self, organizer_id: uuid.UUID, event_id: uuid.UUID, ticket_type_id: uuid.UUID
     ) -> None:
         operation = Operation.TICKET_TYPE_DELETE
-        async with self._transactions() as uow:
+        async with self._change() as (uow, change):
             event = self._owned(await uow.events.get_for_update(event_id), organizer_id, operation)
             event.ensure_ticket_types_editable(operation)
             if not await uow.events.delete_ticket_type(event_id, ticket_type_id):
                 raise NotFound()
-        self._record(
-            AuditAction.TICKET_TYPE_DELETED, operation, ResourceType.TICKET_TYPE, ticket_type_id
-        )
+            _stores(
+                change,
+                AuditAction.TICKET_TYPE_DELETED,
+                operation,
+                ResourceType.TICKET_TYPE,
+                ticket_type_id,
+            )

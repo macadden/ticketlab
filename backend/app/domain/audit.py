@@ -44,6 +44,8 @@ class AuditAction(StrEnum):
     ABANDONMENT_BLOCKED = "abandonment.blocked"
     IDEMPOTENCY_KEY_REUSED = "idempotency.key_reused"
     INPUT_VALIDATION_FAILED = "input.validation_failed"
+    # Any operation whose COMMIT was sent and never answered
+    COMMIT_OUTCOME_UNKNOWN = "commit.outcome_unknown"
 
 
 class Operation(StrEnum):
@@ -73,6 +75,7 @@ class Outcome(StrEnum):
     SUCCESS = "success"
     FAILURE = "failure"
     ERROR = "error"
+    UNKNOWN = "unknown"  # the change may be stored or not; neither a success nor a failure
 
 
 class ActorType(StrEnum):
@@ -94,6 +97,11 @@ class ResourceType(StrEnum):
     TICKET = "ticket"
 
 
+# The only extra fields an unknown outcome keeps: a new field is left out until it is added here.
+# subject_hash links the attempts of a caller whose first users.id may never have been stored.
+_KEPT_WHEN_UNKNOWN = frozenset({"subject_hash"})
+
+
 @dataclass(frozen=True, slots=True)
 class AuditEvent:
     """One audit line. Never holds personal data, tokens or user-written text (S-16, S-26).
@@ -112,3 +120,17 @@ class AuditEvent:
     resource_id: uuid.UUID | None = None
     reason: str | None = None  # a code from a fixed enum, never free text
     fields: Mapping[str, str | int] = field(default_factory=dict)
+
+    def as_unknown(self) -> AuditEvent:
+        """The same attempt when nobody knows whether its change was stored."""
+        return AuditEvent(
+            event=AuditAction.COMMIT_OUTCOME_UNKNOWN,
+            operation=self.operation,
+            outcome=Outcome.UNKNOWN,
+            level="warning",
+            actor_type=self.actor_type,
+            actor_id=self.actor_id,
+            resource_type=self.resource_type,
+            resource_id=self.resource_id,
+            fields={k: v for k, v in self.fields.items() if k in _KEPT_WHEN_UNKNOWN},
+        )

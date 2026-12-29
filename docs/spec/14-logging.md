@@ -57,10 +57,10 @@ should look at this"**, so an ordinary client mistake is never an ERROR.
 | ERROR | Unexpected failure: unhandled exception, 5xx, task out of retries, dependency down | `error.unhandled`, `task.failed`, `dependency.unavailable` |
 | CRITICAL | An invariant is broken or the service cannot work safely | `invariant.violated` (capacity CHECK fired), `config.invalid`, `outbox.backlog_stale` |
 
-### The three outcome classes: info, OK and error
+### The four outcome classes: OK, failure, error and unknown
 
 Every audit and task line carries `outcome`, which is what the user-facing "info / OK / error"
-distinction maps to. Level and outcome are independent: a rejected webhook is `outcome=failure` at
+distinction maps to; `unknown` is for the one case where nobody can tell. Level and outcome are independent: a rejected webhook is `outcome=failure` at
 WARNING; a successful payment is `outcome=success` at INFO.
 
 | Outcome | Meaning | Level | Required for |
@@ -68,6 +68,7 @@ WARNING; a successful payment is `outcome=success` at INFO.
 | `success` ("OK") | The action completed and changed state, or was a safe idempotent no-op | INFO | Every state change in the event catalogue below |
 | `failure` | The action was refused for a known reason (business rule, authorisation, validation, limit) | INFO or WARNING per the catalogue | Every refused security-relevant action (ASVS 16.3.2, 16.3.3) |
 | `error` | The action could not complete because something unexpected happened | ERROR or CRITICAL | Every unhandled exception and every exhausted retry (ASVS 16.3.4) |
+| `unknown` | COMMIT was sent and its answer never came: the change may be stored or not. Never reported as a success or a failure | WARNING | Every audited change whose COMMIT has an unknown outcome (`commit.outcome_unknown`) |
 
 Informational lines without an action (startup, dependency recovered, relay batch) have no
 `outcome`.
@@ -101,7 +102,7 @@ fail the test suite (see Implementation).
 | `dependency` | dependency events | `postgres`, `redis`, `rabbitmq`, `opensearch`, `dynamodb`, `s3`, `secrets_manager`, `eventbridge` |
 
 PCI DSS 10.2.2 coverage: user identification (`actor_id`), type of event (`event`, `action`), date
-and time (`timestamp`), success or failure (`outcome`), origination (`ip_hash`, `service`,
+and time (`timestamp`), success, failure or unknown (`outcome`), origination (`ip_hash`, `service`,
 `request_id`), affected resource (`resource_type`, `resource_id`).
 
 Example audit line (one line in the real output):
@@ -261,6 +262,7 @@ WARNING keeps its meaning.
 | `queue.rejoined` | INFO | success | Iteration 2, F8 step 9: an unused admission token expired, the identity moved to the back and its entry's admission columns were cleared |
 | `admission.issued` | INFO | success | Iteration 2, F8 step 7: the first admission token of a queue entry was issued; never the token or its `jti` |
 | `queue.drawn` | INFO | success | Iteration 2, F8 step 4; `actor_type` `system`, `resource_id` the event id, `count` |
+| `commit.outcome_unknown` | WARNING | unknown | Any operation above that stores a change, when its COMMIT was sent and never answered, or the request was cancelled while waiting (`CommitOutcomeUnknown`, `15-errors.md`). It takes the place of the success event. `action` says what was attempted; the actor and the resource are those of the success event, and of its own fields only `subject_hash` is kept, from a fixed list. Nothing is recorded when there was nothing to store. After `user.provision` the `users.id` may not exist: `subject_hash` links the attempts. Not to be confused with `payment.unknown`, which is a `failure` |
 | `role.granted` (sec `privilege_permissions_changed`) | WARNING | success | `scripts/grant_organizer.py`; WARNING on purpose, privilege changes are always reviewed |
 
 ### Security failures (audit)
@@ -358,6 +360,8 @@ WARNING keeps its meaning.
   the one allowed module-level object: a stateless proxy, not a dependency. `app/domain/` never logs;
   it raises.
 - Log once, where the outcome is decided: either handle and log, or raise. Never log and re-raise.
+  The one exception is `commit.outcome_unknown`: the service records it and the error goes on. It is
+  the audit event of the change, not a second line about the error.
   `log.exception` appears only in the last-resort handlers: the API (`RequestContextMiddleware`,
   which answers the 500 with `request_id` only), Celery `worker_process_init` (the process then
   exits with 78), Celery `task_failure` (`task.failed`, `app/worker/task_logging.py`) and the Lambda wrapper.
@@ -366,6 +370,9 @@ WARNING keeps its meaning.
   that mean a bug (`log_stack`). In the API, an error whose `log_event` is an `AuditAction` is
   recorded through `AuditTrail` instead, never both. A dependency failure that a service absorbs
   goes through the `FailureLog` port, which calls the same `log_handled_error` (`15-errors.md`).
+- A transaction that writes is opened with `audited_change` (`app/services/changes.py`), and the
+  service declares its success event inside it. After the COMMIT the helper records that event, or
+  `commit.outcome_unknown`. It awaits nothing, so a cancelled request leaves the line too.
 - Logging must never break a request: a failing processor falls back to a minimal line
   (`timestamp`, `level`, `event`, `request_id`) and never raises into application code. Only
   `log_strict=True` (tests) lets the failure surface.
@@ -445,6 +452,11 @@ CloudWatch metric filters on the JSON fields feed alarms, and every alarm notifi
 | `ticketlab-security-burst` | Custom metric `TicketLab/SecurityEvents`, filter `{ $.security_event = "authz_fail" \|\| $.security_event = "excess_rate_limit_exceeded" \|\| $.event = "origin.rejected" \|\| $.event = "webhook.signature_invalid" }` on `/ticketlab/ec2/api` and `/aws/lambda/checkin` | ≥ 20 in 5 minutes |
 | `ticketlab-lambda-errors` | Lambda `Errors` metric for the whole account (no `FunctionName` dimension): one alarm for every function | ≥ 1 in 5 minutes |
 
+No filter reads `outcome`, and `commit.outcome_unknown` matches none of them: it is WARNING, has no
+`security_event` and its name is not listed. `ticketlab-api-5xx` still counts the 503 the client got.
+A future filter on `outcome` must match exact values, never `!= "success"`, so that `unknown` is not
+counted as a failure.
+
 Free plan budget (checked 2026-10-23 on the CloudWatch and SNS pricing pages): 6 standard alarms (7
 alarm metrics, because the DLQ alarm reads two queues) and 3 custom metrics, inside CloudWatch's free
 10 alarm metrics and 10 custom metrics per month; SNS
@@ -482,6 +494,9 @@ Logging is tested like any other behaviour. Tests live in `backend/tests/logging
 | `tests/integration/test_expiry_worker.py` | A reservation request's `request_id` appears as `correlation_id` in the `expire_reservation` task log, on every tick, and in the outbox row (it needs the real worker, so it lives with the integration tests and carries the `logging` marker) |
 | `test_task_logging.py` | Task context bound before and cleared after each task; a missing or foreign correlation id is replaced; `task.retry_scheduled` and `task.failed` with their fields; only Celery's duplicate of the task failure is dropped. `tests/integration/test_dead_letter.py` checks the same on a real worker: one retry, exactly one ERROR line, one `correlation_id` |
 | `test_levels.py` | A 404 logs no WARNING or ERROR; a forced exception logs exactly one `error.unhandled` at ERROR and answers the 500 with `request_id` only; a handled `DependencyUnavailable` logs once without a stack trace; a failing processor falls back to the minimal line |
+| `test_unknown_outcome.py` | The `commit.outcome_unknown` line is WARNING, has no `security_event` and matches no metric filter of this file |
+| `tests/unit/test_audited_change.py`, `tests/unit/test_audited_transactions.py` | Which end of a transaction leaves which event; the unknown event keeps only the listed fields; only the listed use cases open a transaction without `audited_change`, and a success is declared only inside `stores(...)` |
+| `tests/integration/test_unknown_commit.py` | Every audited operation with a COMMIT stored, not stored and cancelled leaves one `commit.outcome_unknown`; none when nothing would change; the API answers the same 503 with one audit line and one error line. `test_expiry_worker.py` links an unknown expiry to its `task.noop` retry by `correlation_id` |
 | `test_startup.py` | Invalid settings log one `config.invalid` line (names and types, no values) and exit 78; `AwsInfrastructure` refuses `DEBUG`, `console` and `log_strict` |
 | `test_fail_closed.py` | `configure_logging` and the Celery main process refuse unsafe aws logging; an aws API in console format still writes `config.invalid` as JSON; a crash while configuring logging exits 78; a worker child exits even if its error log call raises; `log_context` cannot override `outcome` or `error_code`; `celery.app.trace` is at WARNING and `logging.raiseExceptions` is off |
 | Flow tests | Each flow in `04-flows.md` asserts its audit events through `InMemoryAuditTrail` (for example, the Tampered webhook scenario asserts `payment.mismatch` and `webhook.signature_invalid`) |

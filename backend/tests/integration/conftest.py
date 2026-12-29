@@ -256,7 +256,8 @@ def backend_image(stack: Stack) -> str:
 
 @dataclass(frozen=True)
 class Api:
-    """The real app over the migrated stack, with fakes for the audit trail and failure log."""
+    """The real app over the migrated stack. `audit` and `failures` are in use unless the app was
+    started with `real_logs`."""
 
     app: FastAPI
     client: AsyncClient
@@ -282,10 +283,13 @@ def random_peer() -> tuple[str, int]:
 
 
 @asynccontextmanager
-async def running_api(settings: Settings, peer: tuple[str, int]) -> AsyncIterator[Api]:
+async def running_api(
+    settings: Settings, peer: tuple[str, int], *, real_logs: bool = False
+) -> AsyncIterator[Api]:
     infrastructure = build_infrastructure(settings)
-    audit = infrastructure.audit_trail = InMemoryAuditTrail()
-    failures = infrastructure.failure_log = InMemoryFailureLog()
+    audit, failures = InMemoryAuditTrail(), InMemoryFailureLog()
+    if not real_logs:
+        infrastructure.audit_trail, infrastructure.failure_log = audit, failures
     app = create_app(settings, infrastructure=infrastructure)
     async with running_client(app, peer=peer) as client:
         issuer = DevTokenIssuer(TEST_JWT_DEV_SECRET)

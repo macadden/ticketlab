@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 from sqlalchemy import select, text
 
-from app.domain.audit import ActorType, AuditAction
+from app.domain.audit import ActorType, AuditAction, Outcome
 from app.domain.errors import (
     EventNotOnSale,
     IdempotencyKeyReused,
@@ -265,7 +265,7 @@ async def test_a_statement_timeout_is_a_definite_failure(office: BoxOffice) -> N
         await holder.rollback()
     assert type(caught.value) is DependencyUnavailable  # not CommitOutcomeUnknown
     assert getattr(caught.value.__cause__.orig, "sqlstate", None) == "57014"  # type: ignore[union-attr]
-    assert stock.releases == 1
+    assert (stock.releases, office.audit.events) == (1, [])
     assert await office.state(ticket) == (0, 10)
     assert await office.statuses(buyer) == []
 
@@ -318,7 +318,12 @@ async def test_a_lost_commit_answer_is_an_unknown_outcome(
     assert (caught.value.http_status, caught.value.code) == (503, "service_unavailable")
     # It was stored, so giving the units back would show stock that does not exist.
     assert await office.state(ticket) == (2, 8)
-    assert (stock.releases, office.audit.events, office.tasks.dispatched) == (0, [], [])
+    assert (stock.releases, office.tasks.dispatched) == (0, [])
+    [audited] = office.audit.events
+    assert (audited.event, audited.outcome) == (
+        AuditAction.COMMIT_OUTCOME_UNKNOWN,
+        Outcome.UNKNOWN,
+    )
     # The client retries with the same key. No timer is sent: the sweep finds the hold.
     again = await office.reserve(buyer, event_id, {ticket: 2}, key="again")
     assert again.replayed and again.reservation.status is HELD
@@ -337,7 +342,7 @@ async def test_a_connection_lost_before_commit_is_a_definite_failure(
     with pytest.raises(DependencyUnavailable) as caught:
         await office.reserve(buyer, event_id, {ticket: 2})
     assert type(caught.value) is DependencyUnavailable
-    assert stock.releases == 1
+    assert (stock.releases, office.audit.events) == (1, [])
     assert await office.state(ticket) == (0, 10)
     assert await office.statuses(buyer) == []
 
@@ -373,6 +378,7 @@ async def test_a_cancellation_before_commit_gives_the_units_back(office: BoxOffi
             await request
         await holder.rollback()
     assert await office.state(ticket) == (0, 10)
+    assert office.audit.events == []
 
 
 # --- Broker ---------------------------------------------------------------------------------------

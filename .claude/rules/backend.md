@@ -40,6 +40,7 @@ Spec: `docs/spec/02-architecture.md`, `03-domain.md`, `04-flows.md`, `05-async.m
 - Domain entities are plain dataclasses whose methods enforce rules (`Reservation.confirm()`, `Reservation.expire()`) through a transitions table. They raise domain exceptions that declare `code` and `http_status`; `app/api/errors.py` has one generic handler (no `if/elif`).
 - Repositories map ORM rows to entities explicitly; the domain never imports SQLAlchemy.
 - Composition root: `app/infrastructure/container.py` (shared base and `build_infrastructure`) with `LocalInfrastructure` in `local_infrastructure.py` and `AwsInfrastructure` in `aws_infrastructure.py` (Abstract Factory); each family module is imported only for its runtime, so an `aws` process never loads `app.adapters.local`. Resources are created in the FastAPI `lifespan` and injected with `Depends`; no module-level singletons.
+- A transaction that writes goes through `audited_change` (`app/services/changes.py`), with its success event declared by `change.stores(...)` next to the write. A use case that opens a plain transaction is listed with its reason in `tests/unit/test_audited_transactions.py`.
 - Ports are per consumer (`EventReader`, `EventSearch`, `NotificationReader`, `DoorAccessRegistry`); do not merge read and write sides that live in different processes.
 
 ## FastAPI conventions

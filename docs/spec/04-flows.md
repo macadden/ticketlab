@@ -56,7 +56,8 @@ Every authenticated request, local or AWS, follows the same steps; only the toke
    (both end with one row), not found means step 6. For a new caller, pending `event_staff` rows for
    that email get their `staff_id`, and the matching `door_access` items are written (F6; from
    Day 5, until then `synced_at` stays null). Audit `user.provisioned`, only when the insert returned
-   a row.
+   a row; after an unknown COMMIT, `commit.outcome_unknown` instead, with the same `users.id` (which
+   may not exist) and `subject_hash`.
 6. Email or identity already linked to another (`iss`, `sub`): the insert returned nothing
    because of `uq_users_email` or `uq_users_issuer_identity`, and the select finds no row either (for example a Cognito user deleted and created again, or
    `a.na+2@gmail.com` after `ana@gmail.com`). Never link accounts by email: answer 403
@@ -156,9 +157,9 @@ Every authenticated request, local or AWS, follows the same steps; only the toke
     error before COMMIT is sent (a refusal, `statement_timeout`, a connection lost in an earlier
     statement, a cancellation) or a COMMIT that PostgreSQL refused. From the moment COMMIT is sent, a
     lost connection, a timeout, a cancellation or an SQLSTATE of class 08, 57 or 58 is an unknown
-    outcome (`CommitOutcomeUnknown`, `15-errors.md`): nothing is released, the answer is 503 and the
-    client retries with the same key. If a release fails, the failure goes to `FailureLog` and the
-    original answer stands. An unanswered `reserve_stock` is not repeated or released either (503).
+    outcome (`CommitOutcomeUnknown`, `15-errors.md`): nothing is released, `commit.outcome_unknown` is
+    audited (`14-logging.md`), the answer is 503 and the client retries with the same key. If a
+    release fails, the failure goes to `FailureLog` and the original answer stands. An unanswered `reserve_stock` is not repeated or released either (503).
     `reconcile_stock` repairs the counter in every one of these cases, normally in about 10 minutes:
     missing units are added only when two runs see them (`05-async.md`; ADR 0017).
 
@@ -189,8 +190,8 @@ The partial unique index makes the "one active reservation" rule hold under conc
 - `DELETE` on a `CANCELLED` reservation answers 204 and changes nothing: no second
   `reservation.cancelled` event, abandonment count or Redis release. So a client that got a 503 can
   repeat it. If the first COMMIT was stored, the answer is that 204; if not, the reservation is
-  cancelled now, or 409 if it expired meanwhile. After an unknown COMMIT nothing is counted or
-  released, and the repeat cannot know it: `reconcile_stock` repairs the units and the count is lost
+  cancelled now, or 409 if it expired meanwhile. After an unknown COMMIT `commit.outcome_unknown`
+  is audited, nothing is counted or released, and the repeat cannot know it: `reconcile_stock` repairs the units and the count is lost
   (`11-security.md`).
 - A `POST` sent together with the `DELETE` may get 409 `stock_unavailable` for the last units, which return
   to Redis after the commit, or pass the penalty check just before the count is written: one extra
