@@ -72,7 +72,8 @@ Longer waits happen in RabbitMQ, in queues no worker consumes and that are not i
 RabbitMQ only expires messages at the head of a queue, so each queue has a single TTL and nothing waits
 behind a longer timer. With a healthy broker and worker, a full hold expires about 1 s late and one
 that ends when its event starts up to about 31 s late. Dead-lettering uses no publisher confirms, so a
-timer can be lost; `sweep_expired_reservations` is the recovery (Day 3C).
+timer can be lost; `sweep_expired_reservations` is the recovery, at most about 2 minutes after
+`expires_at`.
 
 ## Queues and workers
 
@@ -80,20 +81,36 @@ timer can be lost; `sweep_expired_reservations` is the recovery (Day 3C).
 | --- | --- | --- | --- |
 | `payments` | `uv run celery -A app.worker.celery_app worker -Q payments -c 2` | 2 / 1 | Payment processing; must never wait behind PDFs |
 | `tickets` | `... -Q tickets -c 2` | 2 / 1 | PDF generation |
-| `default` | `... -Q default -c 4` | 4 / 2 | Everything else |
+| `default`, `periodic` | `... -Q default,periodic -c 4` | 4 / 2 | Everything else; `periodic` holds the Beat tasks that the next run replaces |
 
 In AWS everything shares one 2 GB instance with the API, RabbitMQ and Redis, so concurrency is lower
 (set through `CELERY_CONCURRENCY` in `compose.aws.yml`), each worker runs with
 `--max-memory-per-child=200000` (KB) and the instance has a 2 GB swap file (`infra/README.md`). The
 queue separation, not the process count, is what keeps payments flowing.
 
-Every queue is declared with `x-dead-letter-exchange=dlx`. Messages rejected after the last retry
-land in queue `dead_letter`, bound to the fanout exchange `dlx`, for inspection in the management UI
-(15672). Every worker declares the three queues, the two wait queues, `dlx` and `dead_letter` each time it
+Every work queue except `periodic` is declared with `x-dead-letter-exchange=dlx`. Messages rejected after
+the last retry land in queue `dead_letter`, bound to the fanout exchange `dlx`, for inspection in the management UI
+(15672). Every worker declares the four queues, the two wait queues, `dlx` and `dead_letter` each time it
 connects, before it consumes (`app/worker/topology.py`), whatever queue it serves: without `dead_letter`, RabbitMQ
 would silently drop rejected messages. The producer declares the queue it publishes to and
 `default`, where the wait queues send their messages, once per connection.
 `task_create_missing_queues=False` makes a misspelt queue an error.
+
+### Periodic messages
+
+Beat sends its tasks to `periodic` with `expires` equal to their period, so an hour without a worker does not
+leave a pile of sweeps. The queue has no dead-letter exchange: on `default`, each expired message would
+reach `dead_letter` among the real failures (ADR 0018). A failed run is logged as `task.failed` and
+dropped, because the next one replaces it.
+
+RabbitMQ drops expired messages only at the head of a queue, so a 300 s message keeps expired 60 s ones
+behind it. After one hour without a worker (measured with times scaled 100 times) at most 8 messages
+waited, and 38 to 39 with `relay_outbox` every 10 s. A worker that arrives late gets only the few that have
+not expired, 0 to 4 when measured: RabbitMQ drops the others, and the worker's own check of `expires` is a second barrier.
+
+Nothing reports a queue without a consumer, and Beat's healthcheck does not see it.
+`tests/unit/test_compose_celery.py` requires every queue used in `TASK_ROUTES` or `BEAT_SCHEDULE` to be in the
+`-Q` of a Compose worker: a new route and its worker arrive in the same change.
 
 RabbitMQ refuses to redeclare a queue with other arguments (406 `PRECONDITION_FAILED`, and the worker
 exits), so changing them means deleting the queue first; the steps are in `infra/README.md`.
@@ -123,14 +140,14 @@ recovers by itself without a failed request (`tests/integration/test_redis_recov
 | Task | Queue | Trigger | Retries | Idempotency guard |
 | --- | --- | --- | --- | --- |
 | `expire_reservation(reservation_id)` | default | After reserving, once `expires_at` arrives ("Waiting" above); `sweep_expired_reservations` | 3, exponential | Acts only if status is `HELD` and `expires_at <= now`; `HELD` but early → send again with the time left |
-| `sweep_expired_reservations()` | default | Beat, every 60 s | none (next run retries) | Only enqueues `expire_reservation` for `HELD` rows with `expires_at < now - 30 s` (limit 500 per run) |
+| `sweep_expired_reservations()` | periodic | Beat, every 60 s | none (next run retries) | Only enqueues `expire_reservation` for `HELD` rows with `expires_at < now - 60 s` (limit 500 per run, oldest first) |
 | `process_payment(provider_ref, status, amount_cents, currency, payment_fingerprint)` | payments | Webhook | 5, exponential | Payment terminal status; advisory lock per (event, fingerprint), then row locks payment → reservation, with every state condition re-checked under them (F2) |
 | `generate_ticket_pdf(ticket_id)` | tickets | Reservation confirmed | 3 | Only if `PENDING_PDF`; deterministic S3 key |
 | `send_fake_webhook(payment_id, decision, test_card)` | default | Fake gateway decision | 3 | Deduplicated downstream by `process_payment` |
-| `relay_outbox()` | default | Beat, every 10 s | none (next run retries) | `published_at` + `FOR UPDATE SKIP LOCKED`, batches of 100 in `created_at` order |
-| `reconcile_stock()` | default | Beat, every 5 min | none | Recomputes from PostgreSQL |
+| `relay_outbox()` | periodic | Beat, every 10 s | none (next run retries) | `published_at` + `FOR UPDATE SKIP LOCKED`, batches of 100 in `created_at` order |
+| `reconcile_stock()` | periodic | Beat, every 5 min | none (next run retries) | Relative corrections guarded by a release marker ("Reconciling the stock" below) |
 | `daily_sales_report()` (iteration 2) | default | Beat, 03:00 UTC | 2 | Overwrites the day's CSV |
-| `draw_due_queues()` (iteration 2) | default | Beat, every 10 s | none (next run retries) | Per event: exclusive waiting-room advisory lock, then `queue_drawn_at IS NULL` re-checked under `FOR NO KEY UPDATE`; the Redis load is `ZADD GT` from `queue_entries`, so a rerun after a crash only reloads (F8) |
+| `draw_due_queues()` (iteration 2) | periodic | Beat, every 10 s | none (next run retries) | Per event: exclusive waiting-room advisory lock, then `queue_drawn_at IS NULL` re-checked under `FOR NO KEY UPDATE`; the Redis load is `ZADD GT` from `queue_entries`, so a rerun after a crash only reloads (F8) |
 | `send_fake_kyc_webhook(verification_id, outcome)` (iteration 2) | default | Fake identity provider decision | 3 | Deduplicated downstream by `process_identity_result` |
 | `process_identity_result(provider_ref, status, reason)` (iteration 2) | default | Identity webhook | 5, exponential | Verification must be `PENDING`; `provider_ref` unique; row locks verification → user (F9) |
 | `noop()` | default | Tests and manual checks only (never Beat, never the API) | none | No state: it only runs the dependency check (`SELECT 1`, Redis `PING`, broker connect) |
@@ -145,9 +162,15 @@ contains no business logic and calls no service.
 its isolation level and its lock order are in F8 (`04-flows.md`) and below.
 
 `expire_reservation` sets `EXPIRED`, decrements `ticket_types.held` and writes outbox
-`ReservationExpired` in one transaction; after commit it releases the Redis stock and, from Day 3C,
-increments `abandon:{event_id}:{identity_hash}` (S-23), all only when the guard passes. A buyer cancellation
-(`DELETE /reservations/{id}`) does the same releases and the same increment (F1 in `04-flows.md`).
+`ReservationExpired` in one transaction; after commit it increments `abandon:{event_id}:{identity_hash}`
+(S-23) and releases the Redis stock, all only when the guard passes. A buyer cancellation
+(`DELETE /reservations/{id}`) does the same increment and the same releases (F1 in `04-flows.md`).
+
+`sweep_expired_reservations` reads the overdue ids without locks, ends its transaction and then publishes them one by
+one. It stops at the first broker failure, because each failed publish can take 5 s and 500 of them would
+hold a worker process for 40 minutes; it logs how many were confirmed and fails once. The next run finds
+the rest still overdue, and a reservation sent twice is harmless. The margin is longer than the 31 s
+that a healthy short hold can take, so a sweep that finds something means lost or delayed timers.
 
 Locks are always taken in the same order to avoid deadlocks: payment → reservation → (iteration 2)
 `queue_entries` → ticket types in `ticket_type_id` order; from iteration 2, identity verification → user (F9). Advisory locks (per
@@ -220,24 +243,46 @@ admission token, which exists only after its event's draw committed, so it never
 draw; and since it locks its `queue_entries` row before any ticket type, a transaction holding a
 ticket type never waits for a `queue_entries` row, while the draw never touches ticket types.
 
-`reconcile_stock` sets `stock:{id} = capacity - sold - held` for every ticket type of
-published events, using a short Redis lock `lock:reconcile` to avoid overlapping runs.
+### Reconciling the stock
+
+`reconcile_stock` brings `stock:{id}` towards `capacity - sold - held` for every ticket type of the
+published events that have not started, without undoing work in flight (ADR 0017). For each one: (a)
+read the release marker, creating it if it is missing, in one command; (b) read PostgreSQL in a short
+transaction, without locks; (c) run a script with both. The order (a), (b) is essential.
+
+- Too many units in Redis: subtracted at once, unless the marker changed or is missing.
+- Too few: stored as a reading, and added when another reading at least 60 s later still misses them; only
+  what both miss. A shortage is normally repaired in about 10 minutes. A release in the same instant can
+  hide part of it from one reading: then it takes about 20, with no fixed maximum.
+- A missing counter is left for the next reservation to load.
+
+Every correction is relative. Work in flight in both readings is added by mistake and taken back later:
+`+n` and then `-n` in `stock.drift_corrected`. Too many units are harmless, because PostgreSQL refuses the sale.
+
+Rule for any code: **whatever raises the units available, in PostgreSQL or in Redis, writes a new marker.** The two
+exceptions, loading a missing key and the shortage correction above, are safe because the units they
+add count as a real excess if they were in flight (proof in ADR 0017).
+
+`lock:reconcile` keeps runs from overlapping. It holds a random token and only its owner deletes it; a run that
+does not get it ends as `task.noop`.
 
 ## Redis keys
 
 | Key | Type | TTL | Use |
 | --- | --- | --- | --- |
-| `stock:{ticket_type_id}` | int | none | Available units; changed only by Lua scripts, `reconcile_stock` and publish (`SET NX`: never overwrites a loaded key) |
+| `stock:{ticket_type_id}` | int | none | Available units; changed only by Lua scripts (`reconcile_stock` included) and by loading it (`SET NX`: never overwrites a loaded key) |
+| `stock_marker:{ticket_type_id}` | string | none | Release marker: 128 random bits made in Python, new in every `release_stock`; `reconcile_stock` creates it if missing (ADR 0017) |
+| `drift:{ticket_type_id}` | hash `gap`, `at` | 15 min | Units that the last `reconcile_stock` found missing, and the Redis time in ms |
 | `rl:id:{identity_hash}:{policy}` | GCRA state | at most the bucket period | Rate limit per identity (Lua GCRA); `policy` is a row of the `06-api.md` rate limit table, shared by its routes |
 | `rl:ip:{ip_hash}:{policy}` | GCRA state | at most the bucket period | Independent bucket per client IP, or per /64 for IPv6 (keyed hash only, never the raw IP) from `CloudFront-Viewer-Address` |
 | `wr:{event_id}:queue` | sorted set | until event end | Cache of the waiting room, one member per identity (S-21, S-30): a drawn entry scores its `position`, a late entry `10**12` + microseconds from `on_sale_at` to `joined_at`; written only with `ZADD GT` and rebuilt from `queue_entries` (F8) |
 | `wr:{event_id}:drawn` | string | until event end | `queue_drawn_at` in epoch ms, set after the cache is loaded; missing while `queue_drawn_at` is set means the cache must be rebuilt (iteration 2) |
 | `lock:wr:{event_id}:load` | string | 30 s (`SET NX EX 30`) | One cache load at a time; the expiry frees the queue if a loader crashes (iteration 2) |
-| `abandon:{event_id}:{identity_hash}` | int | 30 min, reset on every increment (`INCR` then `EXPIRE 1800`) | Expired or cancelled reservations; ≥ 2 blocks reserving (S-23) |
+| `abandon:{event_id}:{identity_hash}` | int | 30 min, reset on every increment (`INCR` and `EXPIRE 1800` in one Lua script: a key without TTL would block forever) | Expired or cancelled reservations; ≥ 2 blocks reserving (S-23) |
 | `risk:ja4ip:{sha256}` | HyperLogLog | 10 min | Distinct identities per JA4 + client network (S-24; `14-logging.md`, "Client network") |
 | `cache:event:{id}` | JSON | 60 s | Event detail; deleted on edit or publish (from Day 5, with the cache) |
 | `cache:search:{sha1(query)}` | JSON | 60 s | Search results |
-| `lock:reconcile` | string | 60 s | Mutual exclusion for `reconcile_stock` |
+| `lock:reconcile` | string | 60 s | Mutual exclusion for `reconcile_stock`: random token, deleted only by its owner |
 | `celery-task-meta-*` | Celery | 1 day | Result backend |
 
 Redis is never a broker in this design and never a source of truth. Only public data is cached,
@@ -251,7 +296,13 @@ lock (F1), so it cannot drift or expire early.
 
 ## Hardening
 
-- Exactly one Beat process; two would duplicate scheduled tasks.
+- Exactly one Beat process; two would duplicate scheduled tasks. Compose gives it a fixed `container_name`, so it
+  cannot be scaled. It runs as the image's non-root user with its schedule file in the container's `/tmp`
+  and no volume: recreating it only delays each task by one period. It needs RabbitMQ and nothing
+  else. Its healthcheck is `celery inspect ping` (`--enable-remote-control`), which stops answering when
+  the scheduler stalls. Memory: 94 MB idle and 174 MB during a ping when measured, limit 256 MB.
+- `broker_connection_max_retries=None`: Beat and the workers never stop trying to reconnect. After Celery's default
+  of 100 attempts a worker exits, and Beat's healthcheck would fail for good with its scheduler running.
 - RabbitMQ: `guest` deleted, user `ticketlab` on vhost `ticketlab`, password from `ticketlab/app`;
   management UI not published, reached through SSM port forwarding.
 - Redis: `requirepass` (or an ACL user) from `ticketlab/app`; not published outside the Docker network.
@@ -264,7 +315,11 @@ lock (F1), so it cannot drift or expire early.
 
 Input: `KEYS = stock keys`, `ARGV = quantities` in the same order. For each key, if
 `GET key` is nil return `{-1, index}` (cold key); if lower than its quantity return `{0, index}`
-(short). If all pass, `DECRBY` each and return `{1}`. The mirrored `release_stock` script does
-`INCRBY` for each key that exists: a missing counter is skipped, because one created with only the
-released units would hide the rest of the stock until `reconcile_stock`. The next reservation loads it
-from PostgreSQL. Neither script is ever repeated after an unknown outcome.
+(short). If all pass, `DECRBY` each and return `{1}`.
+
+The mirrored `release_stock` script takes the stock keys and their marker keys, and as arguments the quantities
+and one new marker. For each ticket type it writes the marker, always, and does `INCRBY` if the stock key
+exists. A missing counter is skipped, because one created with only the released units would hide the rest of
+the stock until `reconcile_stock`; the next reservation loads it from PostgreSQL. The marker comes from
+Python (`secrets.token_hex(16)`), never from `math.random()` in Lua, which repeats its sequence after a
+Redis restart. Neither script is ever repeated after an unknown outcome.

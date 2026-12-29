@@ -77,3 +77,79 @@ async def lossy_proxy(host: str, port: int) -> AsyncIterator[LossyProxy]:
         with contextlib.suppress(TimeoutError):
             async with asyncio.timeout(2):
                 await server.wait_closed()
+
+
+class HoldingProxy:
+    """Keeps one chosen message on its way to the server, long after its client has gone.
+
+    It stands for a stalled network or server: the caller got an error and moved on, and the message
+    still arrives and runs.
+    """
+
+    def __init__(self, host: str, port: int) -> None:
+        self._target = (host, port)
+        self._needle: bytes | None = None
+        self._cut = False
+        self._held: tuple[bytes, asyncio.StreamReader, asyncio.StreamWriter] | None = None
+        self.port = 0
+        self.holding = asyncio.Event()
+
+    def hold(self, needle: bytes, *, cut: bool) -> None:
+        """Hold the next message with this needle; `cut` closes the client's connection at once,
+        otherwise the client waits until its own timeout."""
+        self._needle, self._cut = needle, cut
+
+    async def deliver(self) -> None:
+        """Send the held message now, and wait until the server has run it."""
+        assert self._held is not None
+        data, up_reader, up_writer = self._held
+        up_writer.write(data)
+        await up_writer.drain()
+        answer = await up_reader.read(65536)
+        assert answer and not answer.startswith(b"-"), answer
+        up_writer.close()
+
+    async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        up_reader, up_writer = await asyncio.open_connection(*self._target)
+
+        async def upstream() -> None:
+            while data := await reader.read(65536):
+                if self._needle is not None and self._needle in data:
+                    self._needle = None
+                    self._held = (data, up_reader, up_writer)
+                    answers.cancel()  # deliver() reads the answer
+                    self.holding.set()
+                    if self._cut:
+                        return
+                    continue
+                up_writer.write(data)
+                await up_writer.drain()
+
+        async def downstream() -> None:
+            while data := await up_reader.read(65536):
+                writer.write(data)
+                await writer.drain()
+
+        answers = asyncio.create_task(downstream())
+        try:
+            await upstream()
+        finally:
+            answers.cancel()
+            await asyncio.gather(answers, return_exceptions=True)
+            writer.transport.abort()
+            if self._held is None or self._held[2] is not up_writer:
+                up_writer.transport.abort()
+
+
+@asynccontextmanager
+async def holding_proxy(host: str, port: int) -> AsyncIterator[HoldingProxy]:
+    proxy = HoldingProxy(host, port)
+    server = await asyncio.start_server(proxy.handle, "127.0.0.1", 0)
+    proxy.port = server.sockets[0].getsockname()[1]
+    try:
+        yield proxy
+    finally:
+        server.close()
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(2):
+                await server.wait_closed()

@@ -14,7 +14,8 @@ from typing import Any
 from sqlalchemy import insert, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from app.adapters.redis_stock_counter import stock_key
+from app.adapters.redis_abandonment_counter import abandonment_key
+from app.adapters.redis_stock_counter import RedisStockCounter, stock_key
 from app.domain.events import EventStatus
 from app.domain.ids import new_id
 from app.domain.reservations import ReservationLine, ReservationStatus
@@ -31,8 +32,17 @@ from app.infrastructure.db.models import (
 from app.infrastructure.db.unit_of_work import SqlTransactions
 from app.infrastructure.redis_client import create_redis
 from app.infrastructure.settings import Settings
+from app.ports.abandonment import AbandonmentCounter
 from app.ports.stock import StockCounter
+from app.services.guards import AbandonmentGuard
+from app.services.recovery import (
+    ReconcileResult,
+    ReconcileStock,
+    SweepExpiredReservations,
+    SweepResult,
+)
 from app.services.reservations import (
+    CancelReservation,
     ExpireReservation,
     ReservationDetails,
     ReservationRequest,
@@ -66,6 +76,7 @@ class BoxOffice:
         self.engine: AsyncEngine = create_app_engine(settings)  # direct, never through a proxy
         self.redis = create_redis(settings)
         self.stock: StockCounter = infrastructure.resources.stock
+        self.abandonments: AbandonmentCounter = infrastructure.resources.abandonments
         self.audit = InMemoryAuditTrail()
         self.failures = InMemoryFailureLog()
         self.tasks: Any = InMemoryTaskDispatcher()
@@ -141,7 +152,14 @@ class BoxOffice:
                 self.tasks,
                 self.failures,
                 self.clock,
+                guards=(AbandonmentGuard(self.abandonments),),
             ).execute(buyer, request)
+
+    async def cancel(self, buyer: User, reservation_id: uuid.UUID) -> None:
+        async with self.infrastructure.resources.sessions() as session:
+            await CancelReservation(
+                SqlTransactions(session), self.audit, self.stock, self.abandonments, self.failures
+            ).execute(buyer, reservation_id)
 
     async def expire(self, reservation_id: uuid.UUID) -> bool:
         async with self.infrastructure.resources.sessions() as session:
@@ -149,10 +167,25 @@ class BoxOffice:
                 SqlTransactions(session),
                 self.audit,
                 self.stock,
+                self.abandonments,
                 self.tasks,
                 self.failures,
                 self.clock,
             ).execute(reservation_id)
+
+    async def sweep(self) -> SweepResult:
+        async with self.infrastructure.resources.sessions() as session:
+            return await SweepExpiredReservations(
+                SqlTransactions(session), self.tasks, self.clock
+            ).execute()
+
+    async def reconcile(
+        self, *, drift_min_age: timedelta, clock: Callable[[], datetime]
+    ) -> ReconcileResult:
+        """`clock` chooses the events: only those that start after it."""
+        stock = RedisStockCounter(self.infrastructure.resources.redis, drift_min_age=drift_min_age)
+        async with self.infrastructure.resources.sessions() as session:
+            return await ReconcileStock(SqlTransactions(session), stock, clock).execute()
 
     # --- State --------------------------------------------------------------------------------
 
@@ -169,6 +202,10 @@ class BoxOffice:
     async def state(self, type_id: uuid.UUID) -> tuple[int, int | None]:
         """Units held in PostgreSQL and units left in the Redis counter."""
         return await self.held(type_id), await self.counter(type_id)
+
+    async def abandoned(self, buyer: User, event_id: uuid.UUID) -> int:
+        """Reservations counted against the identity of `buyer` in this event (S-23)."""
+        return int(await self.redis.get(abandonment_key(event_id, buyer.identity_hash)) or 0)
 
     async def statuses(self, buyer: User) -> list[ReservationStatus]:
         async with self.engine.connect() as db:

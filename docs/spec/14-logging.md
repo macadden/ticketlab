@@ -233,8 +233,8 @@ WARNING keeps its meaning.
 | `door_staff.granted`, `door_staff.revoked` (sec `authz_change`) | INFO | success | CU-15; `resource_id` is the event id; the email is never logged |
 | `reservation.created` | INFO | success | F1; `quantity` (units in total) and `total_cents` |
 | `reservation.replayed` | INFO | success | Same `Idempotency-Key` and same request: stored reservation returned |
-| `reservation.rejected` | INFO | failure | `stock_unavailable`, `reservation_already_active`, `ticket_limit_exceeded`, `event_not_on_sale`, `unknown_ticket_type` in `reason` |
-| `reservation.cancelled` | INFO | success | Buyer cancels; counts as an abandonment (S-23) |
+| `reservation.rejected` | INFO | failure | `stock_unavailable`, `reservation_already_active`, `ticket_limit_exceeded`, `event_not_on_sale`, `unknown_ticket_type` in `reason`; `reservation_not_held` with `action` `reservation.cancel` when the buyer cancels one that is `CONFIRMED` or `EXPIRED` |
+| `reservation.cancelled` | INFO | success | Buyer cancels; counts as an abandonment (S-23). Once per reservation: repeating the `DELETE` changes nothing and writes no second event, only its access line |
 | `reservation.expired` | INFO | success | `expire_reservation` |
 | `reservation.confirmed` | INFO | success | `process_payment` |
 | `payment.checkout_started` | INFO | success | F2 step 1; `replayed=true` when the existing `PENDING` payment is returned |
@@ -284,13 +284,13 @@ WARNING keeps its meaning.
 | `task.succeeded` | INFO | success | Task finished and changed state; `duration_ms` |
 | `task.noop` | INFO | success | Idempotency guard: already processed, not `HELD`, not `PENDING_PDF`; also a reservation that is not due yet and was sent again |
 | `task.retry_scheduled` | WARNING | failure | Transient error; `attempt`, `countdown_s`, `exc_type` |
-| `task.failed` | ERROR | error | Out of retries or non-retryable unexpected error; message dead-lettered (`05-async.md`) |
+| `task.failed` | ERROR | error | Out of retries or non-retryable unexpected error; message dead-lettered, or dropped on `periodic`, where the next run replaces it (`05-async.md`) |
 | `outbox.relayed` | INFO | success | Only when the batch was not empty; `count` |
 | `outbox.publish_failed` | ERROR | error | `attempts` increased |
 | `outbox.backlog_stale` | CRITICAL | error | Oldest unpublished row older than 5 minutes |
-| `stock.drift_corrected` | WARNING | success | `reconcile_stock` found Redis different from PostgreSQL; `ticket_type_id`, `delta` |
+| `stock.drift_corrected` | WARNING | success | `reconcile_stock` changed a Redis counter; `ticket_type_id`, `delta` (units added, or removed if negative). `+n` followed by `-n` means work in flight, not drift (ADR 0017) |
 | `queue.cache_rebuilt` | WARNING | success | Iteration 2: `queue_drawn_at` was set but `wr:{event_id}:drawn` was missing (Redis restarted, or the draw died after committing), so the sorted set was rebuilt from `queue_entries` (F8); `count` |
-| `reservation.sweep_enqueued` | INFO | success | `sweep_expired_reservations` found overdue `HELD` rows; `count` (only when not zero). A non-zero count means timer messages are being lost or delayed |
+| `reservation.sweep_enqueued` | INFO | success | `sweep_expired_reservations` found overdue `HELD` rows; `count` sent to the broker (only when not zero). A non-zero count means timer messages are being lost or delayed |
 | `event.schema_invalid` | WARNING | failure | Lambda received an event with the wrong `source` or detail schema (S-13) |
 | `notification.stored`, `notification.duplicate` | INFO | success | `notifications` Lambda |
 | `search.indexed`, `search.version_conflict` | INFO | success | `search_indexer`; a version conflict is success (S-13) |

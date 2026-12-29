@@ -33,6 +33,7 @@ class AuditAction(StrEnum):
     RESERVATION_CREATED = "reservation.created"
     RESERVATION_REPLAYED = "reservation.replayed"
     RESERVATION_EXPIRED = "reservation.expired"
+    RESERVATION_CANCELLED = "reservation.cancelled"
     RESERVATION_REJECTED = "reservation.rejected"
     # Security failures
     AUTH_TOKEN_REJECTED = "auth.token_rejected"
@@ -59,6 +60,7 @@ class Operation(StrEnum):
     RESERVATION_CREATE = "reservation.create"
     RESERVATION_READ = "reservation.read"
     RESERVATION_EXPIRE = "reservation.expire"
+    RESERVATION_CANCEL = "reservation.cancel"
     REQUEST_AUTHENTICATE = "request.authenticate"
     REQUEST_AUTHORIZE = "request.authorize"
     REQUEST_VALIDATE = "request.validate"

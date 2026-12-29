@@ -29,6 +29,7 @@ from app.infrastructure.db.unit_of_work import SqlTransactions
 from app.infrastructure.rate_limit import RateLimitPolicy
 from app.ports.persistence import Transactions
 from app.services.callers import CompleteDoorAssignments, ResolveCaller
+from app.services.guards import AbandonmentGuard
 from app.services.organizer_events import (
     AddTicketType,
     CreateEvent,
@@ -38,7 +39,7 @@ from app.services.organizer_events import (
     PublishEvent,
     UpdateEvent,
 )
-from app.services.reservations import GetReservation, ReserveTickets
+from app.services.reservations import CancelReservation, GetReservation, ReserveTickets
 
 
 def get_infrastructure(request: Request) -> Infrastructure:
@@ -150,6 +151,7 @@ def anonymous_limit(policy: RateLimitPolicy) -> Callable[..., Awaitable[None]]:
 ReadingCaller = Annotated[Caller, Depends(require_caller(RateLimitPolicy.READ))]
 ReadingOrganizer = Annotated[Caller, Depends(require_caller(RateLimitPolicy.READ, Role.ORGANIZER))]
 ReservingCaller = Annotated[Caller, Depends(require_caller(RateLimitPolicy.RESERVE))]
+WritingCaller = Annotated[Caller, Depends(require_caller(RateLimitPolicy.WRITE))]
 WritingOrganizer = Annotated[Caller, Depends(require_caller(RateLimitPolicy.WRITE, Role.ORGANIZER))]
 
 
@@ -203,6 +205,20 @@ def reserve_tickets(transactions: TransactionsDep, infra: InfrastructureDep) -> 
         resources.tasks,
         infra.failure_log,
         utc_now,
+        guards=(AbandonmentGuard(resources.abandonments),),
+    )
+
+
+def cancel_reservation(
+    transactions: TransactionsDep, infra: InfrastructureDep
+) -> CancelReservation:
+    resources = infra.resources
+    return CancelReservation(
+        transactions,
+        infra.audit_trail,
+        resources.stock,
+        resources.abandonments,
+        infra.failure_log,
     )
 
 

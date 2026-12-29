@@ -7,6 +7,7 @@ entities explicitly; driver errors never leave this module (15-errors.md, princi
 import uuid
 from collections.abc import AsyncIterator, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from datetime import datetime
 
 import asyncpg  # type: ignore[import-untyped]
 import sqlalchemy.exc
@@ -98,6 +99,12 @@ class SqlUserRepository:
             .where(EventStaffRow.email_normalized == user.email, EventStaffRow.staff_id.is_(None))
             .values(staff_id=user.id)
         )
+
+    async def identity_hash(self, user_id: uuid.UUID) -> str:
+        found = await self._session.execute(
+            select(UserRow.identity_hash).where(UserRow.id == user_id)
+        )
+        return found.scalar_one()
 
 
 def _event(row: EventRow) -> Event:
@@ -243,6 +250,23 @@ class SqlEventRepository:
             .execution_options(synchronize_session=False)
         )
 
+    async def open_ticket_type_ids(self, now: datetime) -> Sequence[uuid.UUID]:
+        ids = await self._session.scalars(
+            select(TicketTypeRow.id)
+            .join(EventRow, EventRow.id == TicketTypeRow.event_id)
+            .where(EventRow.status == EventStatus.PUBLISHED.value, EventRow.starts_at > now)
+            .order_by(TicketTypeRow.id)
+        )
+        return ids.all()
+
+    async def available_units(self, ticket_type_id: uuid.UUID) -> int | None:
+        available: int | None = await self._session.scalar(
+            select(TicketTypeRow.capacity - TicketTypeRow.sold - TicketTypeRow.held).where(
+                TicketTypeRow.id == ticket_type_id
+            )
+        )
+        return available
+
 
 # Unique constraints of reservations and the error each one means (15-errors.md, principle 6).
 _RESERVATION_CONFLICTS: dict[str, type[TicketLabError]] = {
@@ -350,6 +374,18 @@ class SqlReservationRepository:
             .values(status=reservation.status.value)
             .execution_options(synchronize_session=False)
         )
+
+    async def overdue_ids(self, before: datetime, *, limit: int) -> Sequence[uuid.UUID]:
+        ids = await self._session.scalars(
+            select(ReservationRow.id)
+            .where(
+                ReservationRow.status == ReservationStatus.HELD.value,
+                ReservationRow.expires_at < before,
+            )
+            .order_by(ReservationRow.expires_at, ReservationRow.id)
+            .limit(limit)
+        )
+        return ids.all()
 
     async def _one(self, query: Select[ReservationRow]) -> Reservation | None:
         row = await self._session.scalar(query.execution_options(populate_existing=True))

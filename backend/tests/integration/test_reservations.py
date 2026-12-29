@@ -319,7 +319,7 @@ async def test_a_lost_commit_answer_is_an_unknown_outcome(
     # It was stored, so giving the units back would show stock that does not exist.
     assert await office.state(ticket) == (2, 8)
     assert (stock.releases, office.audit.events, office.tasks.dispatched) == (0, [], [])
-    # The client retries with the same key. No timer is sent: the sweep (Day 3C) finds the hold.
+    # The client retries with the same key. No timer is sent: the sweep finds the hold.
     again = await office.reserve(buyer, event_id, {ticket: 2}, key="again")
     assert again.replayed and again.reservation.status is HELD
     assert await office.state(ticket) == (2, 8)
@@ -485,14 +485,15 @@ async def test_redis_failing_after_an_expiry_does_not_fail_it(office: BoxOffice)
     assert await office.expire(reservation.id) is True
     [absorbed] = office.failures.errors
     assert absorbed.log_context == {"dependency": "redis"}
-    assert await office.state(ticket) == (0, 8)  # low until reconcile_stock (Day 3C)
+    assert await office.state(ticket) == (0, 8)  # low until reconcile_stock
     assert len(office.audit.of(AuditAction.RESERVATION_EXPIRED)) == 1
 
 
 async def test_a_lost_commit_answer_in_an_expiry(
     flaky_db: tuple[BoxOffice, LossyProxy],
 ) -> None:
-    # Accepted until reconcile_stock (11-security.md): the rerun finds it EXPIRED and does nothing.
+    # Accepted (11-security.md): the rerun finds it EXPIRED and does nothing. The abandonment is
+    # not counted, and reconcile_stock repairs the units later.
     office, proxy = flaky_db
     event_id, [ticket] = await office.event(10)
     reservation = (await office.reserve(await office.buyer(), event_id, {ticket: 2})).reservation

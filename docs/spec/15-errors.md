@@ -144,7 +144,7 @@ in the frontend.
 | `validation_error` | 422 | RequestError | Invalid request | Pydantic validation, or a bound the service checks (event dates, more than 10 ticket types or 20 door staff per event); `errors` lists fields | Highlight fields |
 | `stock_unavailable` | 409 | Conflict | Not enough tickets available | Capacity check failed (F1) | Refresh availability |
 | `reservation_already_active` | 409 | Conflict | Active reservation exists | Buyer already holds a `HELD` reservation for the event | Go to checkout |
-| `reservation_not_held` | 409 | Conflict | Reservation is no longer active | Checkout or cancel on `CONFIRMED`, `EXPIRED` or `CANCELLED` | Reload reservation |
+| `reservation_not_held` | 409 | Conflict | Reservation is no longer active | Checkout on `CONFIRMED`, `EXPIRED` or `CANCELLED`; cancel on `CONFIRMED` or `EXPIRED` | Reload reservation |
 | `reservation_expired` | 409 | Conflict | Reservation expired | Still `HELD` but `now >= expires_at` (before the expiry task runs) | Show expired state |
 | `event_not_on_sale` | 409 | Conflict | Event is not on sale | An event buyers can see: before `on_sale_at`, already started, or cancelled. A `DRAFT` answers `unknown_ticket_type` | Show message |
 | `event_not_editable` | 409 | Conflict | Event cannot be changed in its current state | Ticket types created or deleted outside `DRAFT`; `starts_at` or `on_sale_at` after publishing; any change on `CANCELLED` | Show message |
@@ -256,7 +256,7 @@ Ownership failures answer 404, but the service still knows the object exists, so
 | --- | --- | --- |
 | `DomainError`, `AccessError` | Business outcome recorded; task ends normally, no retry | The audit event (`payment.mismatch`, `payment.unknown`, ...) |
 | `retryable=True` (`DependencyUnavailable`, `TransactionAborted`) and the transient driver errors listed per task | `autoretry_for`, `retry_backoff=True`, `retry_backoff_max=MAX_COUNTDOWN_S`, `retry_jitter=True`, `max_retries` from `05-async.md` | `task.retry_scheduled` at WARNING |
-| Out of retries, or any other exception | Message rejected without requeue → `dlx` → `dead_letter` | `task.failed` at ERROR with stack trace (Celery `task_failure` signal) |
+| Out of retries, or any other exception | Message rejected without requeue → `dlx` → `dead_letter`; on `periodic`, which has no dead-letter exchange, it is dropped (ADR 0018) | `task.failed` at ERROR with stack trace (Celery `task_failure` signal) |
 
 PostgreSQL aborts a transaction with SQLSTATE `40P01` (`deadlock_detected`) or `40001`
 (`serialization_failure`) to resolve a lock cycle or a serialization conflict; nothing it wrote

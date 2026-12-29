@@ -1,5 +1,6 @@
 """Queues and configuration of the worker and the producer are those of docs/spec/05-async.md."""
 
+from datetime import timedelta
 from typing import Any
 
 from celery import Celery, current_app
@@ -27,6 +28,8 @@ COMMON = {
     "task_routes": {
         "noop": {"queue": "default"},
         "expire_reservation": {"queue": "default"},
+        "sweep_expired_reservations": {"queue": "periodic"},
+        "reconcile_stock": {"queue": "periodic"},
     },
     "task_create_missing_queues": False,
     "task_ignore_result": True,
@@ -41,6 +44,19 @@ WORKER = {
     "worker_prefetch_multiplier": 1,
     "worker_hijack_root_logger": False,
     "broker_connection_retry_on_startup": True,
+    "broker_connection_max_retries": None,
+    "beat_schedule": {
+        "sweep_expired_reservations": {
+            "task": "sweep_expired_reservations",
+            "schedule": timedelta(seconds=60),
+            "options": {"expires": 60},
+        },
+        "reconcile_stock": {
+            "task": "reconcile_stock",
+            "schedule": timedelta(seconds=300),
+            "options": {"expires": 300},
+        },
+    },
     "control_queue_exclusive": True,
     "event_queue_exclusive": True,
 }
@@ -85,8 +101,11 @@ def test_broker_is_the_ticketlab_user_and_vhost_and_results_use_redis_db_1() -> 
     assert config["result_backend"].endswith("@redis:1/1")
 
 
-def test_every_work_queue_dead_letters_to_dlx() -> None:
-    queues = task_queues()
+def test_every_work_queue_but_periodic_dead_letters_to_dlx() -> None:
+    *queues, periodic = task_queues()
+    # With a dead-letter exchange, every expired Beat message would reach dead_letter (ADR 0018).
+    assert (periodic.name, periodic.durable) == ("periodic", True)
+    assert not periodic.queue_arguments
     assert [queue.name for queue in queues] == ["default", "payments", "tickets"]
     for queue in queues:
         assert queue.durable

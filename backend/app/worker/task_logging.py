@@ -4,6 +4,7 @@ Celery signals, connected when app.worker.celery_app is imported. task_success i
 task's service knows whether it changed something (task.succeeded) or not (task.noop).
 """
 
+import time
 import uuid
 from datetime import UTC, datetime
 from numbers import Real
@@ -45,6 +46,15 @@ def _task_fields(task: Task[..., Any]) -> dict[str, str | int]:
     if task.max_retries is not None:
         fields["max_retries"] = task.max_retries
     return fields
+
+
+def log_outcome(*, changed: bool, started: float) -> None:
+    """The last line of a task that ended well; `started` comes from time.perf_counter()."""
+    duration_ms = round((time.perf_counter() - started) * 1000, 1)
+    if changed:
+        log.info(LogEvent.TASK_SUCCEEDED, outcome="success", duration_ms=duration_ms)
+    else:
+        log.info(LogEvent.TASK_NOOP, outcome="success", duration_ms=duration_ms)
 
 
 @task_prerun.connect

@@ -10,6 +10,7 @@ from testcontainers.core.container import DockerContainer
 from testcontainers.core.network import Network
 from testcontainers.core.wait_strategies import LogMessageWaitStrategy
 
+from tests.compose import worker_queues
 from tests.containers import RabbitServer
 
 PROBE_DIR = Path(__file__).parent / "worker_probe"
@@ -35,6 +36,7 @@ def running_worker(
         container = container.with_network(network)
     for name, value in env.items():
         container = container.with_env(name, value)
+    queues = ",".join(worker_queues()["worker-default"])
     include = ""
     if probe_tasks:
         container = container.with_volume_mapping(str(PROBE_DIR), "/probe", "ro").with_env(
@@ -43,7 +45,7 @@ def running_worker(
         include = " --include probe_tasks"
     container = container.with_command(
         f"celery -A app.worker.celery_app worker{include} --pool prefork"
-        f" --concurrency 1 -Q default --loglevel INFO{flags}"
+        f" --concurrency 1 -Q {queues} --loglevel INFO{flags}"
     ).waiting_for(LogMessageWaitStrategy(" ready."))
     with container:
         yield container

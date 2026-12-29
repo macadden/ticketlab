@@ -21,15 +21,15 @@ console step is written here in order, together with its teardown (`.claude/rule
 1. `cp infra/.env.example infra/.env` and replace every `change-me` with a long random value
    (`openssl rand -hex 24`; `openssl rand -hex 32` for `TICKETLAB_IDENTITY_PEPPER` and
    `TICKETLAB_JWT_DEV_SECRET`, which need at least 32 characters). `infra/.env` is git-ignored; never commit it.
-2. `make up` builds the backend image and starts `postgres`, `redis`, `rabbitmq`, `api` and
-   `worker-default`, waiting until every healthcheck passes. On the first start of an empty
+2. `make up` builds the backend image and starts `postgres`, `redis`, `rabbitmq`, `api`,
+   `worker-default` and `beat`, waiting until every healthcheck passes. On the first start of an empty
    PostgreSQL volume, `scripts/bootstrap_db_roles.sql` creates `ticketlab_migrator` and
    `ticketlab_app` (S-11).
 3. `curl http://localhost:8000/api/v1/health/ready` answers `{"status":"ready"}`.
 4. `make down` stops the stack and keeps the volumes.
 
 Migrations run from the host as `ticketlab_migrator`; only that command gets the DDL password
-(the `api` and `worker-default` containers never receive it, S-11):
+(the `api`, `worker-default` and `beat` containers never receive it, S-11):
 
 ```sh
 cd backend
@@ -58,8 +58,8 @@ messages.
 
 Reservation timers wait in `expiry_wait` and `expiry_tick` and move to `default` when their time is up
 (ADR 0016). While `default` does not exist, RabbitMQ drops the ones that expire, and deleting a wait
-queue drops all of its timers. Until Day 3C nothing recovers them: with reservations open, stop `api`,
-keep `worker-default` running for 11 minutes until both wait queues are empty, and only then start.
+queue drops all of its timers. `sweep_expired_reservations` finds those holds once the stack is up again,
+so they only end later.
 
 Needed once after Day 3A, because the old `default` queue has no dead-letter exchange. Run each step
 from the repository root, in the same zsh or bash, and go on only when it succeeds. Every step can be
@@ -69,7 +69,7 @@ repeated.
 
    ```sh
    C=(docker compose -f infra/compose.local.yml)
-   "${C[@]}" stop api worker-default && "${C[@]}" up --detach --wait rabbitmq
+   "${C[@]}" stop api worker-default beat && "${C[@]}" up --detach --wait rabbitmq
    ```
 
 2. Look at the queues:
@@ -94,7 +94,7 @@ repeated.
 
 4. Only after the delete succeeded, `make up`. Repeat step 2: it now shows `default`, `payments` and
    `tickets` with `x-dead-letter-exchange`, `expiry_wait` and `expiry_tick` with `x-message-ttl`, plus
-   `dead_letter`.
+   `periodic` and `dead_letter`, without arguments.
 
 The roles are created only on an empty volume. After changing the database passwords in
 `infra/.env`, the existing roles keep their old passwords until the volume is recreated, which

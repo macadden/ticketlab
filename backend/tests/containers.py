@@ -5,6 +5,7 @@ port is fixed for the life of the container: a restart would move an ephemeral o
 that reconnects to the same address is exactly what these tests check.
 """
 
+import asyncio
 import secrets
 import socket
 import time
@@ -82,6 +83,11 @@ class RedisServer:
                 client.ping()
 
         wait_until(ping, "Redis")
+
+    async def restart(self) -> None:
+        """Every key is lost: Redis has no persistence, here and in Compose."""
+        await asyncio.to_thread(self.container.get_wrapped_container().restart)
+        await asyncio.to_thread(self.wait_ready)
 
 
 @contextmanager

@@ -1,4 +1,4 @@
-"""Reserve, read and expire (CU-06; F1 in docs/spec/04-flows.md).
+"""Reserve, read, cancel and expire (CU-06; F1 in docs/spec/04-flows.md).
 
 Redis is a fast filter in front of PostgreSQL, which decides every limit. The Redis units are taken
 before the transaction and given back only when it certainly stored nothing; after an unknown
@@ -41,12 +41,14 @@ from app.domain.reservations import (
     request_fingerprint,
 )
 from app.domain.users import User
+from app.ports.abandonment import AbandonmentCounter
 from app.ports.audit import AuditTrail
 from app.ports.errors import CommitOutcomeUnknown, DependencyUnavailable
 from app.ports.failures import FailureLog
 from app.ports.persistence import Transactions, UnitOfWork
 from app.ports.stock import StockCounter, StockReply
 from app.ports.tasks import TaskDispatcher
+from app.services.guards import ReservationGuard
 
 type Clock = Callable[[], datetime]
 type Units = Mapping[uuid.UUID, int]
@@ -80,6 +82,7 @@ class ReserveTickets:
         tasks: TaskDispatcher,
         failure_log: FailureLog,
         clock: Clock,
+        guards: Sequence[ReservationGuard],
     ) -> None:
         self._transactions = transactions
         self._audit_trail = audit_trail
@@ -87,6 +90,7 @@ class ReserveTickets:
         self._tasks = tasks
         self._failure_log = failure_log
         self._clock = clock
+        self._guards = guards
 
     async def execute(self, buyer: User, request: ReservationRequest) -> ReservationDetails:
         fingerprint = request_fingerprint(request.event_id, request.lines)
@@ -98,6 +102,9 @@ class ReserveTickets:
             )
         if stored is not None:
             return self._replay(stored, fingerprint, ticket_types)
+        # After the lookup: a replay returns what is stored, even while the buyer is blocked.
+        for guard in self._guards:
+            await guard.check(buyer, request.event_id)
         sellable = _sellable_event(event, ticket_types, request)
         sellable.ensure_on_sale(self._clock())
 
@@ -248,23 +255,104 @@ class GetReservation:
     async def execute(self, buyer_id: uuid.UUID, reservation_id: uuid.UUID) -> ReservationDetails:
         async with self._transactions() as uow:
             reservation = await uow.reservations.get(reservation_id)
+            owned = _owned(reservation, buyer_id, Operation.RESERVATION_READ, self._audit_trail)
+            ticket_types = await uow.events.ticket_types(owned.event_id)
+        return ReservationDetails(owned, _names(ticket_types), self._clock())
+
+
+def _owned(
+    reservation: Reservation | None,
+    buyer_id: uuid.UUID,
+    operation: Operation,
+    audit_trail: AuditTrail,
+) -> Reservation:
+    """The reservation, if it is the caller's; otherwise the answer of an unknown id."""
+    if reservation is None:
+        raise NotFound()
+    if reservation.buyer_id != buyer_id:
+        audit_trail.record(
+            AuditEvent(
+                event=AuditAction.AUTHZ_DENIED,
+                operation=operation,
+                outcome=Outcome.FAILURE,
+                level="warning",
+                resource_type=ResourceType.RESERVATION,
+                resource_id=reservation.id,
+                reason=AuthzDenial.NOT_OWNER.value,
+            )
+        )
+        raise NotFound()
+    return reservation
+
+
+class _AbandonedHold:
+    """What follows the commit of an expiry or a cancellation, in Redis.
+
+    Neither step can undo the other or the commit, so each failure is absorbed on its own. The count
+    goes first: reconcile_stock repairs the units, nothing repairs a lost count (accepted, S-23).
+    """
+
+    def __init__(
+        self, stock: StockCounter, abandonments: AbandonmentCounter, failure_log: FailureLog
+    ) -> None:
+        self._stock = stock
+        self._abandonments = abandonments
+        self._failure_log = failure_log
+
+    async def settle(self, reservation: Reservation, identity_hash: str) -> None:
+        try:
+            await self._abandonments.record(reservation.event_id, identity_hash)
+        except DependencyUnavailable as exc:
+            self._failure_log.handled(exc)
+        try:
+            await self._stock.release(
+                {item.ticket_type_id: item.quantity for item in reservation.items}
+            )
+        except DependencyUnavailable as exc:
+            self._failure_log.handled(exc)
+
+
+class CancelReservation:
+    """The buyer gives a hold up, even one past its deadline that has not expired yet (F1)."""
+
+    def __init__(
+        self,
+        transactions: Transactions,
+        audit_trail: AuditTrail,
+        stock: StockCounter,
+        abandonments: AbandonmentCounter,
+        failure_log: FailureLog,
+    ) -> None:
+        self._transactions = transactions
+        self._audit_trail = audit_trail
+        self._abandoned = _AbandonedHold(stock, abandonments, failure_log)
+
+    async def execute(self, buyer: User, reservation_id: uuid.UUID) -> None:
+        """Repeating it on a cancelled reservation does nothing: a client that got a 503 may have
+        cancelled it already. After an unknown COMMIT nothing below runs (15-errors.md)."""
+        async with self._transactions() as uow:
+            # Without a lock first, so nobody can hold somebody else's row. The owner never changes.
+            found = await uow.reservations.get(reservation_id)
+            _owned(found, buyer.id, Operation.RESERVATION_CANCEL, self._audit_trail)
+            reservation = await uow.reservations.get_for_update(reservation_id)
             if reservation is None:
                 raise NotFound()
-            if reservation.buyer_id != buyer_id:
-                self._audit_trail.record(
-                    AuditEvent(
-                        event=AuditAction.AUTHZ_DENIED,
-                        operation=Operation.RESERVATION_READ,
-                        outcome=Outcome.FAILURE,
-                        level="warning",
-                        resource_type=ResourceType.RESERVATION,
-                        resource_id=reservation.id,
-                        reason=AuthzDenial.NOT_OWNER.value,
-                    )
-                )
-                raise NotFound()
-            ticket_types = await uow.events.ticket_types(reservation.event_id)
-        return ReservationDetails(reservation, _names(ticket_types), self._clock())
+            if reservation.status is ReservationStatus.CANCELLED:
+                return
+            reservation.cancel()
+            await uow.reservations.save_status(reservation)
+            for item in reservation.items:  # in ticket_type_id order
+                await uow.events.release_units(item.ticket_type_id, item.quantity)
+        self._audit_trail.record(
+            AuditEvent(
+                event=AuditAction.RESERVATION_CANCELLED,
+                operation=Operation.RESERVATION_CANCEL,
+                outcome=Outcome.SUCCESS,
+                resource_type=ResourceType.RESERVATION,
+                resource_id=reservation.id,
+            )
+        )
+        await self._abandoned.settle(reservation, buyer.identity_hash)
 
 
 class ExpireReservation:
@@ -275,15 +363,15 @@ class ExpireReservation:
         transactions: Transactions,
         audit_trail: AuditTrail,
         stock: StockCounter,
+        abandonments: AbandonmentCounter,
         tasks: TaskDispatcher,
         failure_log: FailureLog,
         clock: Clock,
     ) -> None:
         self._transactions = transactions
         self._audit_trail = audit_trail
-        self._stock = stock
+        self._abandoned = _AbandonedHold(stock, abandonments, failure_log)
         self._tasks = tasks
-        self._failure_log = failure_log
         self._clock = clock
 
     async def execute(self, reservation_id: uuid.UUID) -> bool:
@@ -300,6 +388,7 @@ class ExpireReservation:
                 for item in reservation.items:  # in ticket_type_id order
                     await uow.events.release_units(item.ticket_type_id, item.quantity)
                 await uow.outbox.add(reservation_expired(reservation))
+                identity_hash = await uow.users.identity_hash(reservation.buyer_id)
         if not overdue:
             # A hold that ends when its event starts comes here every 30 s until due (ADR 0016).
             # Outside the transaction: a slow broker must not hold the row lock. If the broker is
@@ -316,11 +405,6 @@ class ExpireReservation:
                 resource_id=reservation.id,
             )
         )
-        try:
-            await self._stock.release(
-                {item.ticket_type_id: item.quantity for item in reservation.items}
-            )
-        except DependencyUnavailable as exc:
-            # A retry would find it EXPIRED and do nothing; reconcile_stock fixes the counter.
-            self._failure_log.handled(exc)
+        # A retry would find it EXPIRED and do nothing, so a failure here is not raised.
+        await self._abandoned.settle(reservation, identity_hash)
         return True

@@ -1,8 +1,8 @@
 """Queues, routing and configuration shared by the Celery worker and the producer.
 
-docs/spec/05-async.md is the reference; ADR 0015 and 0016 the decisions. Both sides declare a queue
-with the same arguments because both read them here: RabbitMQ refuses to redeclare it otherwise
-(406 PRECONDITION_FAILED).
+docs/spec/05-async.md is the reference; ADR 0015, 0016 and 0018 the decisions. Both sides declare a
+queue with the same arguments because both read them here: RabbitMQ refuses to redeclare it
+otherwise (406 PRECONDITION_FAILED).
 """
 
 from datetime import timedelta
@@ -17,14 +17,32 @@ from app.infrastructure.settings import Settings
 
 DEFAULT_QUEUE = "default"
 QUEUE_NAMES = (DEFAULT_QUEUE, "payments", "tickets")
+# Messages from Beat that the next run replaces. They expire, and here an expired or failed one is
+# dropped: on `default` it would pile up in dead_letter among the real failures (ADR 0018).
+PERIODIC_QUEUE = "periodic"
 DEAD_LETTER_EXCHANGE = "dlx"
 DEAD_LETTER_QUEUE = "dead_letter"
 
 EXPIRE_RESERVATION = "expire_reservation"
+SWEEP_EXPIRED_RESERVATIONS = "sweep_expired_reservations"
+RECONCILE_STOCK = "reconcile_stock"
 # One entry per row of the Tasks table in 05-async.md that is implemented or already dispatched.
 TASK_ROUTES = {
     "noop": {"queue": DEFAULT_QUEUE},
     EXPIRE_RESERVATION: {"queue": DEFAULT_QUEUE},
+    SWEEP_EXPIRED_RESERVATIONS: {"queue": PERIODIC_QUEUE},
+    RECONCILE_STOCK: {"queue": PERIODIC_QUEUE},
+}
+
+
+def _every(period: timedelta, task: str) -> dict[str, Any]:
+    # `expires` is the period: a run that waited that long is about to be replaced.
+    return {"task": task, "schedule": period, "options": {"expires": period.total_seconds()}}
+
+
+BEAT_SCHEDULE = {
+    SWEEP_EXPIRED_RESERVATIONS: _every(timedelta(seconds=60), SWEEP_EXPIRED_RESERVATIONS),
+    RECONCILE_STOCK: _every(timedelta(minutes=5), RECONCILE_STOCK),
 }
 
 # The longest countdown, ETA or retry wait on a work queue. The worker keeps such a message
@@ -54,8 +72,9 @@ PRODUCER_TIMEOUT_S = 1.0
 
 
 def task_queues() -> tuple[Queue, ...]:
-    """The work queues; a message rejected without requeue goes to the dead-letter exchange."""
-    return tuple(
+    """The work queues. A message rejected without requeue goes to the dead-letter exchange, except
+    on `periodic`, which has none."""
+    work = tuple(
         Queue(
             name,
             exchange=Exchange(name, type="direct", durable=True),
@@ -65,6 +84,8 @@ def task_queues() -> tuple[Queue, ...]:
         )
         for name in QUEUE_NAMES
     )
+    exchange = Exchange(PERIODIC_QUEUE, type="direct", durable=True)
+    return *work, Queue(PERIODIC_QUEUE, exchange=exchange, routing_key=PERIODIC_QUEUE, durable=True)
 
 
 def dead_letter_queue() -> Queue:
@@ -123,6 +144,10 @@ def worker_config(settings: Settings) -> dict[str, Any]:
         "worker_prefetch_multiplier": 1,
         "worker_hijack_root_logger": False,
         "broker_connection_retry_on_startup": True,
+        # Never give up: after Celery's 100 attempts a worker exits, and Beat's health check stops
+        # answering for good while its scheduler goes on.
+        "broker_connection_max_retries": None,
+        "beat_schedule": BEAT_SCHEDULE,
         # RabbitMQ 4 denies transient non-exclusive queues (deprecated feature
         # transient_nonexcl_queues); Celery's remote-control and event queues are transient, so
         # they are declared exclusive to their connection (05-async.md).

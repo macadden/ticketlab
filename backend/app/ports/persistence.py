@@ -9,6 +9,7 @@ Audit events are recorded after the block, once the change is committed.
 import uuid
 from collections.abc import Sequence
 from contextlib import AbstractAsyncContextManager
+from datetime import datetime
 from typing import Protocol
 
 from app.domain.events import Event, TicketType
@@ -26,6 +27,10 @@ class UserRepository(Protocol):
 
     async def link_door_staff(self, user: User) -> None:
         """Fill staff_id on the pending door assignments of the user's email (F0 step 5)."""
+        ...
+
+    async def identity_hash(self, user_id: uuid.UUID) -> str:
+        """Of an existing user; it never changes (S-22)."""
         ...
 
 
@@ -67,6 +72,14 @@ class EventRepository(Protocol):
         """Take from `held`; same lock order."""
         ...
 
+    async def open_ticket_type_ids(self, now: datetime) -> Sequence[uuid.UUID]:
+        """Ticket types of the published events that have not started, in id order."""
+        ...
+
+    async def available_units(self, ticket_type_id: uuid.UUID) -> int | None:
+        """capacity - sold - held as committed now, without a lock; None when it is gone."""
+        ...
+
 
 class ReservationRepository(Protocol):
     async def lock_identity(self, event_id: uuid.UUID, identity_hash: str) -> None:
@@ -95,6 +108,10 @@ class ReservationRepository(Protocol):
     async def get_for_update(self, reservation_id: uuid.UUID) -> Reservation | None: ...
 
     async def save_status(self, reservation: Reservation) -> None: ...
+
+    async def overdue_ids(self, before: datetime, *, limit: int) -> Sequence[uuid.UUID]:
+        """HELD reservations whose `expires_at` is earlier than `before`, oldest first, no locks."""
+        ...
 
 
 class Outbox(Protocol):

@@ -1,4 +1,4 @@
-"""POST and GET /reservations (CU-06; F1 in 04-flows.md, 06-api.md; S-05, S-09, API1 ownership)."""
+"""Reservations of a buyer (CU-06; F1 in 04-flows.md, 06-api.md; S-05, S-09, S-23, ownership)."""
 
 import asyncio
 import uuid
@@ -8,10 +8,12 @@ from typing import Any
 
 import pytest
 from httpx import AsyncClient, Response
+from sqlalchemy import select, update
 
 from app.domain.audit import AuditAction, Operation
 from app.domain.events import EventStatus
 from app.domain.ids import new_id
+from app.infrastructure.db.models import ReservationRow
 from app.ports.errors import DependencyUnavailable
 from tests.integration.box_office import LATER, PRICE, BoxOffice, now, open_box_office
 from tests.integration.conftest import Api, Stack
@@ -218,3 +220,125 @@ async def test_a_broker_down_after_the_commit_still_answers_201(
     [absorbed] = api.failures.errors
     assert isinstance(absorbed, DependencyUnavailable)
     assert absorbed.log_context == {"dependency": "rabbitmq"}
+
+
+# --- DELETE /reservations/{id} and the abandonment penalty (S-23) ---------------------------------
+
+
+async def _hold(api: Api, buyer: dict[str, str], office: BoxOffice) -> tuple[str, uuid.UUID]:
+    event_id, [ticket] = await office.event(10)
+    created = await _post(api.client, buyer, _body(event_id, {ticket: 2}))
+    assert created.status_code == 201, created.text
+    return f"{URL}/{created.json()['id']}", ticket
+
+
+async def test_cancel_and_cancel_again(api: Api, office: BoxOffice, buyer: dict[str, str]) -> None:
+    url, ticket = await _hold(api, buyer, office)
+    first = await api.client.delete(url, headers=buyer)
+    assert (first.status_code, first.content) == (204, b"")
+    assert (await api.client.get(url, headers=buyer)).json()["status"] == "CANCELLED"
+    assert await office.state(ticket) == (0, 10)
+    [audited] = api.audit.of(AuditAction.RESERVATION_CANCELLED)
+    assert audited.operation is Operation.RESERVATION_CANCEL
+    assert url.endswith(str(audited.resource_id))
+
+    # The answer after a 503: nothing is audited, counted or released a second time.
+    marker = await office.stock.marker(ticket)
+    counts = await _abandonment_counts(office, audited.resource_id)
+    again = await api.client.delete(url, headers=buyer)
+    assert (again.status_code, again.content) == (204, b"")
+    assert len(api.audit.of(AuditAction.RESERVATION_CANCELLED)) == 1
+    assert await _abandonment_counts(office, audited.resource_id) == counts == [1]
+    assert await office.stock.marker(ticket) == marker  # every release writes a new one
+    assert await office.state(ticket) == (0, 10)
+
+
+async def _abandonment_counts(office: BoxOffice, reservation_id: uuid.UUID | None) -> list[int]:
+    async with office.engine.connect() as db:
+        query = select(ReservationRow.event_id).where(ReservationRow.id == reservation_id)
+        event_id = (await db.scalars(query)).one()
+    keys = [key async for key in office.redis.scan_iter(f"abandon:{event_id}:*")]
+    return [int(await office.redis.get(key)) for key in keys]
+
+
+async def test_another_buyer_cannot_cancel(
+    api: Api, office: BoxOffice, buyer: dict[str, str]
+) -> None:
+    url, ticket = await _hold(api, buyer, office)
+    stranger = api.auth(f"{new_id()}@example.com")
+    foreign = await api.client.delete(url, headers=stranger)
+    unknown = await api.client.delete(f"{URL}/{new_id()}", headers=stranger)
+    assert _code(foreign) == (404, "not_found")
+    assert _without_ids(foreign) == _without_ids(unknown)
+    [denied] = api.audit.of(AuditAction.AUTHZ_DENIED)
+    assert (denied.operation, denied.reason) == (Operation.RESERVATION_CANCEL, "not_owner")
+    assert (await api.client.get(url, headers=buyer)).json()["status"] == "HELD"
+    assert await office.state(ticket) == (2, 8)
+    assert _code(await api.client.delete(url)) == (401, "unauthenticated")
+
+
+async def test_cancel_spends_the_write_bucket(api: Api, office: BoxOffice) -> None:
+    before = {key async for key in office.redis.scan_iter("rl:id:*")}
+    caller = api.auth(f"{new_id()}@example.com")
+    response = await api.client.delete(f"{URL}/{new_id()}", headers=caller)
+    assert _code(response) == (404, "not_found")
+    spent = {key async for key in office.redis.scan_iter("rl:id:*")} - before
+    assert [key.decode().rsplit(":", 1)[-1] for key in spent] == ["write"]  # S-05
+
+
+@pytest.mark.parametrize("status", ["CONFIRMED", "EXPIRED"])
+async def test_a_reservation_that_ended_cannot_be_cancelled(
+    api: Api, office: BoxOffice, buyer: dict[str, str], status: str
+) -> None:
+    url, ticket = await _hold(api, buyer, office)
+    async with office.engine.begin() as db:
+        ended = update(ReservationRow).where(ReservationRow.id == uuid.UUID(url.split("/")[-1]))
+        await db.execute(ended.values(status=status))
+    assert _code(await api.client.delete(url, headers=buyer)) == (409, "reservation_not_held")
+    [refused] = api.audit.of(AuditAction.RESERVATION_REJECTED)
+    assert (refused.operation, refused.reason) == (
+        Operation.RESERVATION_CANCEL,
+        "reservation_not_held",
+    )
+    assert await office.state(ticket) == (2, 8)
+
+
+async def test_a_malformed_id_is_422(api: Api, buyer: dict[str, str]) -> None:
+    response = await api.client.delete(f"{URL}/not-a-uuid", headers=buyer)
+    assert _code(response) == (422, "validation_error")
+
+
+@pytest.mark.scenario
+async def test_abandonment(api: Api, office: BoxOffice) -> None:
+    buyer = api.auth(f"{new_id()}@example.com")
+    (event_id, [ticket]), (other, [other_ticket]) = await office.event(10), await office.event(10)
+    body = _body(event_id, {ticket: 1})
+
+    first = await _post(api.client, buyer, body, "first")
+    expires_at = datetime.fromisoformat(first.json()["expires_at"])
+    office.clock = lambda: expires_at
+    assert await office.expire(uuid.UUID(first.json()["id"])) is True
+    second = await _post(api.client, buyer, body)
+    assert second.status_code == 201, second.text  # one abandonment is not enough
+    cancelled = await api.client.delete(f"{URL}/{second.json()['id']}", headers=buyer)
+    assert cancelled.status_code == 204
+
+    third = await _post(api.client, buyer, body)
+    assert _code(third) == (429, "reservation_cooldown")
+    assert 1790 <= int(third.headers["Retry-After"]) <= 1800
+    [blocked] = api.audit.of(AuditAction.ABANDONMENT_BLOCKED)
+    assert (blocked.level, blocked.resource_id) == ("warning", event_id)
+    assert await office.state(ticket) == (0, 10)
+
+    # A replay reserves nothing, so the penalty does not reach it.
+    replay = await _post(api.client, buyer, body, "first")
+    assert (replay.status_code, replay.json()["status"]) == (200, "EXPIRED")
+    # Only this event is paused. This is the fifth POST of the minute (S-05).
+    assert (await _post(api.client, buyer, _body(other, {other_ticket: 1}))).status_code == 201
+
+    [penalty] = [key async for key in office.redis.scan_iter(f"abandon:{event_id}:*")]
+    await office.redis.pexpire(penalty, 1)
+    identity = penalty.decode().rsplit(":", 1)[1]
+    await office.redis.delete(f"rl:id:{identity}:reserve")
+    await asyncio.sleep(0.05)
+    assert (await _post(api.client, buyer, body)).status_code == 201

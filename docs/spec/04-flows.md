@@ -89,7 +89,9 @@ Every authenticated request, local or AWS, follows the same steps; only the toke
    same fingerprint, return that reservation with 200 (`reservation.replayed`), whatever its status and
    without enqueueing anything; with a different fingerprint, answer 422 `idempotency_key_reused`
    (`idempotency.key_reused`).
-   Anti-bot (`12-bot-defense.md`): MVP checks that no abandonment penalty is active (S-23, Day 3C).
+   Anti-bot (`12-bot-defense.md`): MVP checks that no abandonment penalty is active (S-23): 429
+   `reservation_cooldown`. The check comes after the lookup, so a replay is never blocked; if Redis
+   does not answer it, 503 and nothing is reserved (S-27).
    Iteration 2 adds, for queued events only, a DNI verified before the event's cutoff (403
    `identity_verification_required` or `identity_verified_too_late`, S-29) and a valid single-use
    `X-Admission-Token` (S-21), plus the `RiskPolicy` score, which may require `X-Human-Token` (S-24, S-25).
@@ -157,7 +159,8 @@ Every authenticated request, local or AWS, follows the same steps; only the toke
     outcome (`CommitOutcomeUnknown`, `15-errors.md`): nothing is released, the answer is 503 and the
     client retries with the same key. If a release fails, the failure goes to `FailureLog` and the
     original answer stands. An unanswered `reserve_stock` is not repeated or released either (503).
-    `reconcile_stock` repairs the counter within 5 minutes in every one of these cases (Day 3C).
+    `reconcile_stock` repairs the counter in every one of these cases, normally in about 10 minutes:
+    missing units are added only when two runs see them (`05-async.md`; ADR 0017).
 
 The partial unique index makes the "one active reservation" rule hold under concurrency; the
 `CHECK (sold + held <= capacity)` constraint is the last barrier.
@@ -166,17 +169,32 @@ The partial unique index makes the "one active reservation" rule hold under conc
 
 - `expire_reservation` (05-async) locks the reservation row; if it is `HELD` and `expires_at <= now`
   it sets `EXPIRED`, decrements `held` per item (in `ticket_type_id` order), writes outbox
-  `ReservationExpired`, and after commit releases the Redis stock and increments the abandonment
-  counter (S-23, Day 3C). If it is `HELD` but not due, it sends itself again with the time left,
+  `ReservationExpired`, and after commit increments the abandonment counter (S-23) and then releases
+  the Redis stock. If it is `HELD` but not due, it sends itself again with the time left,
   after its transaction: a hold that ends when the event starts comes back every 30 s (ADR 0016). Any
-  other state is a no-op. If Redis fails after the commit, the failure goes to `FailureLog` and the
-  task finishes: a retry would find `EXPIRED` and do nothing.
+  other state is a no-op. If Redis fails after the commit, each of the two steps reports its own
+  failure to `FailureLog` and the task finishes: a retry would find `EXPIRED` and do nothing. The
+  count goes first because `reconcile_stock` repairs the stock and nothing repairs the count.
 - `sweep_expired_reservations` (Beat, every 60 s) enqueues `expire_reservation` for every `HELD`
-  reservation with `expires_at < now - 30 s`, so a lost or delayed message never leaves a
-  reservation (and its stock) held forever.
-- `DELETE /api/v1/reservations/{id}` (buyer, owner): only `HELD` (409 `reservation_not_held`
-  otherwise); sets `CANCELLED`, decrements `held`, releases Redis stock and increments the
-  abandonment counter exactly like an expiry (S-23).
+  reservation with `expires_at < now - 60 s`, so a lost or delayed message never leaves a
+  reservation (and its stock) held forever. With a healthy broker and worker, a hold whose timer was
+  lost ends at most about 2 minutes after `expires_at` (60 s of margin and 60 s of period), plus one
+  minute for every 500 overdue holds ahead of it.
+- `DELETE /api/v1/reservations/{id}` (buyer, owner; 404 for anybody else): locks the reservation row,
+  sets `CANCELLED` and decrements `held`; after commit it does the same two steps as an expiry. A hold
+  past its `expires_at` that is still `HELD` can be cancelled. `CONFIRMED` and `EXPIRED` answer 409
+  `reservation_not_held`. It writes no outbox event.
+- A cancellation and an expiry of the same hold both lock its row first. The second one finds it no
+  longer `HELD`, so the units are released once and one abandonment is counted.
+- `DELETE` on a `CANCELLED` reservation answers 204 and changes nothing: no second
+  `reservation.cancelled` event, abandonment count or Redis release. So a client that got a 503 can
+  repeat it. If the first COMMIT was stored, the answer is that 204; if not, the reservation is
+  cancelled now, or 409 if it expired meanwhile. After an unknown COMMIT nothing is counted or
+  released, and the repeat cannot know it: `reconcile_stock` repairs the units and the count is lost
+  (`11-security.md`).
+- A `POST` sent together with the `DELETE` may get 409 `stock_unavailable` for the last units, which return
+  to Redis after the commit, or pass the penalty check just before the count is written: one extra
+  hold, and then the penalty applies.
 
 ## F2 · Pay (CU-07)
 

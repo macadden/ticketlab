@@ -6,7 +6,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Header, Response, status
 
 from app.api import deps
-from app.api.deps import ReadingCaller, ReservingCaller
+from app.api.deps import ReadingCaller, ReservingCaller, WritingCaller
 from app.api.v1.mappers import reservation_response
 from app.api.v1.responses import CALLER, problems
 from app.api.v1.schemas.reservations import (
@@ -16,7 +16,12 @@ from app.api.v1.schemas.reservations import (
 )
 from app.domain.errors import IdempotencyKeyRequired
 from app.domain.reservations import ReservationLine
-from app.services.reservations import GetReservation, ReservationRequest, ReserveTickets
+from app.services.reservations import (
+    CancelReservation,
+    GetReservation,
+    ReservationRequest,
+    ReserveTickets,
+)
 
 router = APIRouter(prefix="/reservations", tags=["reservations"])
 
@@ -64,3 +69,18 @@ async def get_reservation(
     service: Annotated[GetReservation, Depends(deps.get_reservation)],
 ) -> ReservationResponse:
     return reservation_response(await service.execute(caller.user.id, reservation_id))
+
+
+@router.delete(
+    "/{reservation_id}",
+    response_model=None,
+    status_code=status.HTTP_204_NO_CONTENT,
+    responses=problems(*CALLER, 404, 409, 422),
+)
+async def cancel_reservation(
+    caller: WritingCaller,
+    reservation_id: uuid.UUID,
+    service: Annotated[CancelReservation, Depends(deps.cancel_reservation)],
+) -> None:
+    """Release a held reservation. It counts as abandoned; repeating it changes nothing."""
+    await service.execute(caller.user, reservation_id)

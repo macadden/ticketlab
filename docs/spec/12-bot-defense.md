@@ -122,9 +122,13 @@ circumventing such controls unlawful; it is the reference model, not a jurisdict
 ### S-23 Abandonment penalty (MVP)
 
 - `expire_reservation` and a buyer cancellation (`DELETE /reservations/{id}`) increment
-  `abandon:{event_id}:{identity_hash}` and reset its TTL to 30 minutes. Counting cancellations closes
+  `abandon:{event_id}:{identity_hash}` and reset its TTL to 30 minutes, in one Lua script. Counting cancellations closes
   the loophole of holding for 9 minutes and cancelling just before expiry.
 - With a value ≥ 2, `POST /reservations` for that event answers 429 `reservation_cooldown` with `Retry-After` until the key expires (`15-errors.md`).
+  The seconds are rounded up: the key still blocks during its last one.
+- `AbandonmentGuard` runs after the `Idempotency-Key` lookup, so a replay is never blocked, and fails closed: with Redis
+  down the answer is 503 (S-27). `ReserveTickets` receives it in a list of guards, where iteration 2 adds its own.
+- A cancellation and an expiry of the same hold count once. A Redis restart clears the counters (accepted, `11-security.md`).
 
 ### S-24 Risk score with graduated response (iteration 2)
 

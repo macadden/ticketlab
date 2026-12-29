@@ -19,6 +19,7 @@ from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.adapters.celery_task_dispatcher import CeleryTaskDispatcher
+from app.adapters.redis_abandonment_counter import RedisAbandonmentCounter
 from app.adapters.redis_stock_counter import RedisStockCounter
 from app.adapters.structlog_audit_trail import StructlogAuditTrail
 from app.adapters.structlog_failure_log import StructlogFailureLog
@@ -30,6 +31,7 @@ from app.infrastructure.rate_limit import RateLimiter
 from app.infrastructure.readiness import check_dependencies
 from app.infrastructure.redis_client import create_redis
 from app.infrastructure.settings import Settings
+from app.ports.abandonment import AbandonmentCounter
 from app.ports.audit import AuditTrail
 from app.ports.failures import FailureLog
 from app.ports.stock import StockCounter
@@ -47,6 +49,7 @@ class SharedResources:
     redis: Redis
     rate_limiter: RateLimiter
     stock: StockCounter
+    abandonments: AbandonmentCounter
     tasks: CeleryTaskDispatcher
 
 
@@ -97,6 +100,7 @@ class Infrastructure(ABC):
                 redis=redis,
                 rate_limiter=RateLimiter(redis),
                 stock=RedisStockCounter(redis),
+                abandonments=RedisAbandonmentCounter(redis),
                 tasks=CeleryTaskDispatcher(create_producer_app(self.settings)),
             )
 

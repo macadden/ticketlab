@@ -29,5 +29,31 @@ class StockCounter(Protocol):
         ...
 
     async def release(self, units: Mapping[uuid.UUID, int]) -> None:
-        """Give the units back. A missing counter is skipped: PostgreSQL reloads it later."""
+        """Give the units back and, in the same step, write a new release marker for each type.
+
+        A missing counter is skipped (PostgreSQL reloads it later), but its marker is written.
+        """
+        ...
+
+    # reconcile_stock only, in this order: marker(), read PostgreSQL, correct() (ADR 0017).
+
+    async def marker(self, ticket_type_id: uuid.UUID) -> str:
+        """The release marker, created in the same step if it is missing."""
+        ...
+
+    async def correct(self, ticket_type_id: uuid.UUID, *, available: int, marker: str) -> int:
+        """Bring the counter towards `available`; the units added (or removed, negative).
+
+        `available` was read from PostgreSQL after `marker`. Too many units are removed at once,
+        unless the marker changed: then `available` may be older than a release. Too few are added
+        only when an earlier run also saw them missing. A missing counter is left alone.
+        """
+        ...
+
+    async def lock_reconcile(self) -> str | None:
+        """The token of the lock, or None when another run holds it. It expires by itself."""
+        ...
+
+    async def unlock_reconcile(self, token: str) -> None:
+        """Release the lock only if `token` still owns it."""
         ...

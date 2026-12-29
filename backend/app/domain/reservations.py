@@ -8,10 +8,14 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
 
+from app.domain.audit import Operation
 from app.domain.errors import InvalidReservationTransition, TicketLimitExceeded
 
 HOLD_DURATION = timedelta(minutes=10)
 MAX_UNITS_PER_RESERVATION = 6
+# Business rule 13 (S-23): expired or cancelled holds of one identity in one event.
+ABANDONMENTS_TO_BLOCK = 2
+ABANDONMENT_PENALTY = timedelta(minutes=30)
 MAX_UNITS_PER_IDENTITY = 6  # per event, HELD plus CONFIRMED (business rules 2 and 11)
 
 
@@ -104,11 +108,18 @@ class Reservation:
         self._move_to(ReservationStatus.EXPIRED)
 
     def cancel(self) -> None:
-        self._move_to(ReservationStatus.CANCELLED)
+        """Allowed while HELD, even past its deadline (F1, "Ending a hold")."""
+        self._move_to(ReservationStatus.CANCELLED, action=Operation.RESERVATION_CANCEL)
 
-    def _move_to(self, target: ReservationStatus) -> None:
+    def _move_to(
+        self, target: ReservationStatus, *, action: Operation = Operation.RESERVATION_CREATE
+    ) -> None:
         if target not in _TRANSITIONS[self.status]:
             raise InvalidReservationTransition(
-                log_context={"resource_type": "reservation", "resource_id": str(self.id)}
+                log_context={
+                    "resource_type": "reservation",
+                    "resource_id": str(self.id),
+                    "action": action.value,
+                }
             )
         self.status = target

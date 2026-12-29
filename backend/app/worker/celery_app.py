@@ -29,7 +29,12 @@ EXIT_RUNTIME_NOT_STARTED = 78
 
 
 celery_app = Celery(
-    "ticketlab", include=["app.worker.tasks.reservations", "app.worker.tasks.system"]
+    "ticketlab",
+    include=[
+        "app.worker.tasks.reservations",
+        "app.worker.tasks.stock",
+        "app.worker.tasks.system",
+    ],
 )
 celery_app.add_defaults(lambda: worker_config(load_settings()))
 celery_app.steps["consumer"].add(DeclareTopology)

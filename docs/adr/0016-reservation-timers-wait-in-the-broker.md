@@ -67,8 +67,9 @@ about 31 s for one that ends when its event starts, whose tickets nobody can buy
 - The task runs out of retries: three, within about 7 s. A PostgreSQL outage longer than that sends
   the timers that arrive during it to `dead_letter`, and a short hold is exposed on every round.
 
-The recovery is `sweep_expired_reservations` (every 60 s, Day 3C), which reads PostgreSQL and needs no
-message. Until it exists, a hold whose timer is lost stays `HELD`.
+The recovery is `sweep_expired_reservations` (every 60 s), which reads PostgreSQL and needs no message. It
+picks up holds more than 60 s overdue, so a lost timer costs at most about 120 s with a healthy broker and
+worker, plus one minute for every 500 overdue holds.
 
 ## Alternatives considered
 
@@ -79,7 +80,7 @@ message. Until it exists, a hold whose timer is lost stays `HELD`.
   RabbitMQ 4.
 - Quorum queues with Celery's native delayed delivery: not tested. It means deleting and recreating
   every queue, and it adds a set of exchanges and queues of Celery's own.
-- Only the sweep: every expiry would be up to 90 s late, and the common case would depend on polling.
+- Only the sweep: every expiry would be up to 120 s late, and the common case would depend on polling.
 - Closing sales 10 minutes before the start, so that every hold is a full one: loses last-minute
   sales, when people buy at the door.
 
@@ -99,8 +100,8 @@ message. Until it exists, a hold whose timer is lost stays `HELD`.
 - Tests shorten a TTL with a RabbitMQ policy on their own broker (the lower of policy and argument
   applies), so there is no setting for it. The real arguments are asserted separately, because a
   policy would hide a wrong one.
-- The sweep's 30 s margin is shorter than the 31 s above, so it would sometimes pick up a tick that is
-  only on its way. Harmless, but `reservation.sweep_enqueued` would stop meaning "messages are being
-  lost". Raising it to 60 s is an open point for Day 3C.
+- The sweep's margin is 60 s (2026-12-29; first written as 30 s). It has to be longer than the 31 s above, or
+  it would pick up ticks that are only on their way, and `reservation.sweep_enqueued` would stop meaning
+  "messages are being lost".
 - If Day 4 chooses quorum queues, Celery moves every countdown to its native delayed delivery. The
   wait queues keep working and the 16 s limit loses its reason.

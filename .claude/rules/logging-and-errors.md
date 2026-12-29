@@ -36,7 +36,7 @@ Controls: S-16, S-26, S-27 in `11-security.md`. Logs, event names, error titles 
 - Adapters and repositories translate driver errors (`asyncpg`, `redis`, `kombu`, `botocore`, OpenSearch) into TicketLab exceptions with `raise ... from exc`; named constraints map to domain errors.
 - Fail closed: an exception inside a security check rejects the request (401, 403 or 503), never lets it through. Only the catalogue cache may fall back to PostgreSQL.
 - No bare `except`, no `except Exception` outside the last-resort handlers, no `pass` or default return in an `except` that guards a security or money decision.
-- Celery: domain errors end the task without retry; only `retryable=True` and listed transient errors are in `autoretry_for`; `task_acks_on_failure_or_timeout=False` so final failures reach `dead_letter`.
+- Celery: domain errors end the task without retry; only `retryable=True` and listed transient errors are in `autoretry_for`; `task_acks_on_failure_or_timeout=False` so final failures reach `dead_letter` (dropped on `periodic`, ADR 0018).
 - Same answer where a difference would leak (404 for not-yours, one `invalid_signature`, one `unauthenticated`, one `ticket_invalid`); the real reason goes to the log.
 
 ## Tests that ship with the change

@@ -19,7 +19,10 @@ from celery.utils.serialization import UnpickleableExceptionWrapper
 
 from app.domain.ids import new_id
 from app.ports.errors import DependencyUnavailable
+from app.services.recovery import ReconcileResult, StockCorrection, SweepResult
 from app.worker import task_logging
+from app.worker.tasks import reservations, stock
+from tests.factories import set_required_env
 from tests.logging.conftest import JsonLineReader
 
 pytestmark = pytest.mark.logging
@@ -149,3 +152,62 @@ def test_a_wrapped_third_party_exception_keeps_its_real_name(
     task_failure.send(sender=_Task(), task_id="task-1", exception=wrapped)
     [line] = json_lines()
     assert line["exc_type"] == "DriverError"
+
+
+@pytest.fixture
+def _celery_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Celery reads its configuration when it runs the first task of the process.
+    monkeypatch.setenv("TICKETLAB_RUNTIME", "local")
+    set_required_env(monkeypatch)
+
+
+class _Runtime:
+    """A worker runtime whose service has already answered."""
+
+    infrastructure = None
+
+    def __init__(self, result: object) -> None:
+        self._result = result
+
+    def run(self, coroutine: Any) -> object:
+        coroutine.close()
+        return self._result
+
+
+@pytest.mark.usefixtures("_celery_settings")
+def test_a_sweep_that_fails_halfway_logs_what_it_sent_and_fails_once(
+    json_logging: Callable[..., None],
+    json_lines: JsonLineReader,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    json_logging()
+    result = SweepResult(2, DependencyUnavailable(log_context={"dependency": "rabbitmq"}))
+    monkeypatch.setattr(reservations, "current_runtime", lambda: _Runtime(result))
+    assert reservations.sweep_expired_reservations.apply().state == "FAILURE"
+    sent, failed = json_lines()
+    assert (sent["event"], sent["level"], sent["count"]) == (
+        "reservation.sweep_enqueued",
+        "info",
+        2,
+    )
+    assert (failed["event"], failed["level"]) == ("task.failed", "error")
+    assert failed["exc_type"] == "DependencyUnavailable"
+
+
+@pytest.mark.usefixtures("_celery_settings")
+def test_a_reconcile_that_fails_halfway_logs_its_corrections_and_fails_once(
+    json_logging: Callable[..., None],
+    json_lines: JsonLineReader,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    json_logging()
+    done = (StockCorrection(new_id(), 3), StockCorrection(new_id(), -2))
+    result = ReconcileResult(done, DependencyUnavailable(log_context={"dependency": "redis"}))
+    monkeypatch.setattr(stock, "current_runtime", lambda: _Runtime(result))
+    assert stock.reconcile_stock.apply().state == "FAILURE"
+    *corrections, failed = json_lines()
+    assert [(c["event"], c["level"], c["ticket_type_id"], c["delta"]) for c in corrections] == [
+        ("stock.drift_corrected", "warning", str(c.ticket_type_id), c.delta) for c in done
+    ]
+    assert (failed["event"], failed["level"]) == ("task.failed", "error")
+    assert failed["exc_type"] == "DependencyUnavailable"
