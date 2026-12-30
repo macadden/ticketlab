@@ -26,6 +26,7 @@ from tests.integration.workers import (
     running_worker,
     throwaway_env,
 )
+from tests.ryuk import start_ryuk
 
 
 @pytest.fixture
@@ -98,6 +99,7 @@ def beat(broker: RabbitServer, backend_image: str) -> Iterator[DockerContainer]:
     )
     for name, value in throwaway_env(broker).items():
         container = container.with_env(name, value)
+    start_ryuk()
     with container:
         yield container
 

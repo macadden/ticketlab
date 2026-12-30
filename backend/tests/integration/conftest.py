@@ -46,6 +46,7 @@ from tests.factories import TEST_JWT_DEV_SECRET, make_settings
 from tests.fakes.audit import InMemoryAuditTrail
 from tests.fakes.failures import InMemoryFailureLog
 from tests.integration.alembic_cli import run_alembic
+from tests.ryuk import start_ryuk
 
 REPO_DIR = Path(__file__).resolve().parents[3]
 COMPOSE_FILE = REPO_DIR / "infra" / "compose.local.yml"
@@ -159,6 +160,7 @@ def stack() -> Iterator[Stack]:
     if reason is not None:
         pytest.skip(reason)
     images = compose_images()
+    start_ryuk()
 
     passwords = {
         name: secrets.token_hex(16)

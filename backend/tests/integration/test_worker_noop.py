@@ -16,6 +16,7 @@ from testcontainers.core.wait_strategies import LogMessageWaitStrategy
 from app.infrastructure.broker import broker_url, result_backend_url
 from app.infrastructure.celery_config import task_queues
 from tests.integration.conftest import Stack
+from tests.ryuk import start_ryuk
 
 RESULT_TIMEOUT_S = 60
 
@@ -29,6 +30,7 @@ def worker(stack: Stack, backend_image: str) -> Iterator[DockerContainer]:
         "celery -A app.worker.celery_app worker --pool prefork --concurrency 2 -Q default"
         " --loglevel INFO"
     ).waiting_for(LogMessageWaitStrategy(" ready."))
+    start_ryuk()
     with container:
         yield container
 

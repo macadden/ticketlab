@@ -12,6 +12,7 @@ from testcontainers.core.wait_strategies import LogMessageWaitStrategy
 
 from tests.compose import worker_queues
 from tests.containers import RabbitServer
+from tests.ryuk import start_ryuk
 
 PROBE_DIR = Path(__file__).parent / "worker_probe"
 
@@ -48,6 +49,7 @@ def running_worker(
         f"celery -A app.worker.celery_app worker{include} --pool prefork"
         f" --concurrency 1 -Q {queues} --loglevel INFO{flags}"
     ).waiting_for(LogMessageWaitStrategy(" ready."))
+    start_ryuk()
     with container:
         yield container
 

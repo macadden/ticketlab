@@ -29,6 +29,7 @@ from tests.integration.conftest import (
     compose_images,
     docker_unavailable_reason,
 )
+from tests.ryuk import start_ryuk
 
 READY_TIMEOUT_S = 90
 
@@ -65,9 +66,11 @@ def _free_port() -> int:
 
 
 def _images() -> dict[str, str]:
+    """Of Compose, with everything ready to create a container."""
     reason = docker_unavailable_reason()
     if reason is not None:
         pytest.skip(reason)
+    start_ryuk()
     return compose_images()
 
 

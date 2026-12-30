@@ -26,6 +26,7 @@ from tests.integration.conftest import (
     compose_images,
     docker_unavailable_reason,
 )
+from tests.ryuk import start_ryuk
 
 SCHEMA = """
 SELECT 'column', table_name || '.' || column_name || ' ' || data_type || ' ' || is_nullable
@@ -61,6 +62,7 @@ def throwaway() -> Iterator[Settings]:
         .with_exposed_ports(5432)
         .waiting_for(LogMessageWaitStrategy("init process complete"))
     )
+    start_ryuk()
     with postgres:
         settings = make_settings(
             "local",
