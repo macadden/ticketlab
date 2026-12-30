@@ -9,7 +9,11 @@ from datetime import datetime, timedelta
 from enum import StrEnum
 
 from app.domain.audit import Operation
-from app.domain.errors import InvalidReservationTransition, TicketLimitExceeded
+from app.domain.errors import (
+    InvalidReservationTransition,
+    ReservationExpired,
+    TicketLimitExceeded,
+)
 
 HOLD_DURATION = timedelta(minutes=10)
 MAX_UNITS_PER_RESERVATION = 6
@@ -101,6 +105,14 @@ class Reservation:
         """Still HELD past its deadline: the expiry task has not run yet."""
         return self.status is ReservationStatus.HELD and now >= self.expires_at
 
+    def ensure_payable(self, now: datetime) -> None:
+        """A checkout needs a hold that is still running (F2 step 1)."""
+        refusal = self._refusal(Operation.PAYMENT_CHECKOUT)
+        if self.status is not ReservationStatus.HELD:
+            raise InvalidReservationTransition(log_context=refusal)
+        if self.is_overdue(now):
+            raise ReservationExpired(log_context=refusal)
+
     def confirm(self) -> None:
         self._move_to(ReservationStatus.CONFIRMED)
 
@@ -115,11 +127,12 @@ class Reservation:
         self, target: ReservationStatus, *, action: Operation = Operation.RESERVATION_CREATE
     ) -> None:
         if target not in _TRANSITIONS[self.status]:
-            raise InvalidReservationTransition(
-                log_context={
-                    "resource_type": "reservation",
-                    "resource_id": str(self.id),
-                    "action": action.value,
-                }
-            )
+            raise InvalidReservationTransition(log_context=self._refusal(action))
         self.status = target
+
+    def _refusal(self, action: Operation) -> dict[str, str | int]:
+        return {
+            "resource_type": "reservation",
+            "resource_id": str(self.id),
+            "action": action.value,
+        }

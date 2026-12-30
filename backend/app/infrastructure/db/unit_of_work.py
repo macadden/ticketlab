@@ -19,14 +19,26 @@ from app.domain.errors import IdempotencyKeyReused, ReservationAlreadyActive, Ti
 from app.domain.events import Event, EventStatus, TicketType
 from app.domain.ids import new_id
 from app.domain.outbox import DomainEvent
+from app.domain.payments import (
+    RECOVER_AFTER,
+    RECOVER_AT_MOST,
+    RECOVER_MAX_EXPONENT,
+    Payment,
+    PaymentResult,
+    PaymentStatus,
+    RefundReason,
+)
 from app.domain.reservations import Reservation, ReservationItem, ReservationStatus
+from app.domain.tickets import Ticket
 from app.domain.users import User
 from app.infrastructure.db.models import (
     EventRow,
     EventStaffRow,
     OutboxEventRow,
+    PaymentRow,
     ReservationItemRow,
     ReservationRow,
+    TicketRow,
     TicketTypeRow,
     UserRow,
 )
@@ -35,7 +47,7 @@ from app.infrastructure.errors import (
     DependencyUnavailable,
     TransactionAborted,
 )
-from app.ports.persistence import UnitOfWork
+from app.ports.persistence import DecidedPayment, UnappliedDecision, UnitOfWork
 
 # deadlock_detected and serialization_failure: nothing was committed.
 _ABORTED = frozenset({"40P01", "40001"})
@@ -250,6 +262,17 @@ class SqlEventRepository:
             .execution_options(synchronize_session=False)
         )
 
+    async def sell_units(self, ticket_type_id: uuid.UUID, quantity: int) -> None:
+        sold = await self._session.scalar(
+            update(TicketTypeRow)
+            .where(TicketTypeRow.id == ticket_type_id, TicketTypeRow.held >= quantity)
+            .values(held=TicketTypeRow.held - quantity, sold=TicketTypeRow.sold + quantity)
+            .returning(TicketTypeRow.id)
+            .execution_options(synchronize_session=False)
+        )
+        if sold is None:
+            raise RuntimeError(f"ticket type {ticket_type_id} does not hold {quantity} units")
+
     async def open_ticket_type_ids(self, now: datetime) -> Sequence[uuid.UUID]:
         ids = await self._session.scalars(
             select(TicketTypeRow.id)
@@ -412,6 +435,182 @@ class SqlReservationRepository:
         )
 
 
+def _payment(row: PaymentRow) -> Payment:
+    return Payment(
+        id=row.id,
+        reservation_id=row.reservation_id,
+        provider_ref=row.provider_ref,
+        amount_cents=row.amount_cents,
+        currency=row.currency,
+        status=PaymentStatus(row.status),
+        refund_reason=None if row.refund_reason is None else RefundReason(row.refund_reason),
+    )
+
+
+class SqlPaymentRepository:
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def pending_of(self, reservation_id: uuid.UUID) -> Payment | None:
+        row = await self._session.scalar(
+            select(PaymentRow)
+            .where(
+                PaymentRow.reservation_id == reservation_id,
+                PaymentRow.status == PaymentStatus.PENDING.value,
+            )
+            .execution_options(populate_existing=True)
+        )
+        return None if row is None else _payment(row)
+
+    async def add(self, payment: Payment) -> None:
+        # uq_payments_reservation_pending is only the last barrier here: a violation is a bug.
+        await self._session.execute(
+            insert(PaymentRow).values(
+                id=payment.id,
+                reservation_id=payment.reservation_id,
+                provider_ref=payment.provider_ref,
+                status=payment.status.value,
+                amount_cents=payment.amount_cents,
+                currency=payment.currency,
+            )
+        )
+
+    async def store_decision(
+        self, decision: PaymentResult, *, decided_at: datetime, recover_at: datetime
+    ) -> uuid.UUID | None:
+        payment_id: uuid.UUID | None = await self._session.scalar(
+            update(PaymentRow)
+            .where(
+                PaymentRow.provider_ref == decision.provider_ref,
+                PaymentRow.status == PaymentStatus.PENDING.value,
+                PaymentRow.raw_payload.is_(None),  # the first decision wins
+            )
+            .values(
+                raw_payload=decision.to_stored(),
+                payment_fingerprint=decision.payment_fingerprint,
+                decided_at=decided_at,
+                recover_at=recover_at,
+            )
+            .returning(PaymentRow.id)
+            .execution_options(synchronize_session=False)
+        )
+        return payment_id
+
+    async def by_provider_ref(self, provider_ref: uuid.UUID) -> DecidedPayment | None:
+        row = (
+            await self._session.execute(
+                select(PaymentRow.id, PaymentRow.raw_payload).where(
+                    PaymentRow.provider_ref == provider_ref
+                )
+            )
+        ).one_or_none()
+        if row is None:
+            return None
+        if row.raw_payload is None:
+            raise RuntimeError(f"payment {row.id} has no decision and did not take this one")
+        return DecidedPayment(row.id, PaymentResult.from_stored(row.raw_payload))
+
+    async def unapplied(self, payment_id: uuid.UUID) -> UnappliedDecision | None:
+        row = (
+            await self._session.execute(
+                select(ReservationRow.event_id, PaymentRow.raw_payload)
+                .join(ReservationRow, ReservationRow.id == PaymentRow.reservation_id)
+                .where(
+                    PaymentRow.id == payment_id,
+                    PaymentRow.status == PaymentStatus.PENDING.value,
+                    PaymentRow.raw_payload.is_not(None),
+                )
+            )
+        ).one_or_none()
+        if row is None:
+            return None
+        return UnappliedDecision(row.event_id, PaymentResult.from_stored(row.raw_payload))
+
+    async def lock_card(self, event_id: uuid.UUID, payment_fingerprint: str) -> None:
+        key = func.hashtextextended(f"{event_id}:{payment_fingerprint}", 0)
+        await self._session.execute(select(func.pg_advisory_xact_lock(key)))
+
+    async def get_for_update(self, payment_id: uuid.UUID) -> Payment | None:
+        row = await self._session.scalar(
+            select(PaymentRow)
+            .where(PaymentRow.id == payment_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        return None if row is None else _payment(row)
+
+    async def units_of_card(self, event_id: uuid.UUID, payment_fingerprint: str) -> int:
+        units = await self._session.scalar(
+            select(func.sum(ReservationItemRow.quantity))
+            .join(ReservationRow, ReservationRow.id == ReservationItemRow.reservation_id)
+            .join(PaymentRow, PaymentRow.reservation_id == ReservationRow.id)
+            .where(
+                PaymentRow.payment_fingerprint == payment_fingerprint,
+                PaymentRow.status == PaymentStatus.APPROVED.value,
+                ReservationRow.event_id == event_id,
+                ReservationRow.status == ReservationStatus.CONFIRMED.value,
+            )
+        )
+        return units or 0
+
+    async def save_outcome(self, payment: Payment) -> None:
+        await self._session.execute(
+            update(PaymentRow)
+            .where(PaymentRow.id == payment.id)
+            .values(status=payment.status.value, refund_reason=payment.refund_reason)
+            .execution_options(synchronize_session=False)
+        )
+
+    async def due_ids(self, now: datetime, *, limit: int) -> Sequence[uuid.UUID]:
+        ids = await self._session.scalars(
+            select(PaymentRow.id)
+            .where(
+                PaymentRow.status == PaymentStatus.PENDING.value,
+                PaymentRow.raw_payload.is_not(None),
+                PaymentRow.recover_at <= now,
+            )
+            .order_by(PaymentRow.recover_at, PaymentRow.id)
+            .limit(limit)
+        )
+        return ids.all()
+
+    async def move_back(self, payment_id: uuid.UUID, *, now: datetime) -> None:
+        exponent = func.least(PaymentRow.recovery_attempts, RECOVER_MAX_EXPONENT)
+        wait = func.least(RECOVER_AFTER * func.power(2, exponent), RECOVER_AT_MOST)
+        await self._session.execute(
+            update(PaymentRow)
+            .where(
+                PaymentRow.id == payment_id,
+                # It may have been applied since it was sent; then there is nothing to recover.
+                PaymentRow.status == PaymentStatus.PENDING.value,
+            )
+            .values(recover_at=now + wait, recovery_attempts=PaymentRow.recovery_attempts + 1)
+            .execution_options(synchronize_session=False)
+        )
+
+
+class SqlTicketRepository:
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def add_all(self, tickets: Sequence[Ticket]) -> None:
+        await self._session.execute(
+            insert(TicketRow),
+            [
+                {
+                    "id": ticket.id,
+                    "reservation_id": ticket.reservation_id,
+                    "ticket_type_id": ticket.ticket_type_id,
+                    "holder_id": ticket.holder_id,
+                    "jti": ticket.jti,
+                    "status": ticket.status.value,
+                    "recover_at": ticket.recover_at,
+                }
+                for ticket in tickets
+            ],
+        )
+
+
 class SqlOutbox:
     def __init__(self, session: AsyncSession, correlation_id: uuid.UUID | None) -> None:
         self._session = session
@@ -433,6 +632,8 @@ class SqlUnitOfWork:
         self.users = SqlUserRepository(session)
         self.events = SqlEventRepository(session)
         self.reservations = SqlReservationRepository(session)
+        self.payments = SqlPaymentRepository(session)
+        self.tickets = SqlTicketRepository(session)
         self.outbox = SqlOutbox(session, correlation_id)
 
 

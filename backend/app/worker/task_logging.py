@@ -23,14 +23,15 @@ from app.infrastructure.logging import LogEvent
 log = structlog.get_logger(__name__)
 
 
-def _correlation_id(value: object) -> uuid.UUID:
-    """The id of the request that started the chain; a new one if it is missing or not a UUID."""
+def _correlation_id(task: Task[..., Any]) -> uuid.UUID | None:
+    """The id of the request that started the chain, or None if it is missing or not a UUID."""
+    value = getattr(task.request, CORRELATION_HEADER, None)
     if isinstance(value, str):
         try:
             return parse_id(value)
         except ValueError:
             pass  # not ours: it must not reach a log line (CWE-117)
-    return new_id()
+    return None
 
 
 def _task_fields(task: Task[..., Any]) -> dict[str, str | int]:
@@ -48,6 +49,19 @@ def _task_fields(task: Task[..., Any]) -> dict[str, str | int]:
     return fields
 
 
+def _signal_fields(task: Task[..., Any]) -> dict[str, str | int]:
+    """The fields of a line that may come from the worker's main process, where nothing is bound.
+
+    Celery handles a lost process there. A Beat task has no header: the id its run made died with
+    the process, and none is made up for it.
+    """
+    fields = _task_fields(task)
+    correlation_id = _correlation_id(task)
+    if correlation_id is not None:
+        fields["correlation_id"] = str(correlation_id)
+    return fields
+
+
 def log_outcome(*, changed: bool, started: float) -> None:
     """The last line of a task that ended well; `started` comes from time.perf_counter()."""
     duration_ms = round((time.perf_counter() - started) * 1000, 1)
@@ -59,7 +73,7 @@ def log_outcome(*, changed: bool, started: float) -> None:
 
 @task_prerun.connect
 def _bind_context(task: Task[..., Any], **_: object) -> None:
-    correlation_id = _correlation_id(getattr(task.request, CORRELATION_HEADER, None))
+    correlation_id = _correlation_id(task) or new_id()
     structlog.contextvars.clear_contextvars()
     structlog.contextvars.bind_contextvars(correlation_id=str(correlation_id), **_task_fields(task))
 
@@ -85,12 +99,13 @@ def _exc_type(exc: BaseException | None) -> str:
 
 
 @task_retry.connect
-def _log_retry(reason: Retry, **_: object) -> None:
+def _log_retry(sender: Task[..., Any], reason: Retry, **_: object) -> None:
     log.warning(
         LogEvent.TASK_RETRY_SCHEDULED,
         outcome="failure",
         countdown_s=_countdown_s(reason.when),
         exc_type=_exc_type(reason.exc),
+        **_signal_fields(sender),
     )
 
 
@@ -108,5 +123,5 @@ def _log_failure(
         outcome="error",
         exc_type=_exc_type(exception),
         exc_info=exception,
-        **(_task_fields(sender) if sender.request.id is not None else fields),
+        **(_signal_fields(sender) if sender.request.id is not None else fields),
     )

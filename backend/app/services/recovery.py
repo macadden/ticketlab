@@ -1,6 +1,6 @@
-"""Periodic repairs run by Beat (docs/spec/05-async.md, "Tasks"; ADR 0016, 0017).
+"""Periodic repairs run by Beat (docs/spec/05-async.md, "Tasks"; ADR 0016, 0017, 0019).
 
-Both stop at the first infrastructure failure and return it with what they did before, so the task
+All stop at the first infrastructure failure and return it with what they did before, so the task
 can log the work done and then fail once. The next run starts again.
 """
 
@@ -20,6 +20,7 @@ type Clock = Callable[[], datetime]
 # was lost or delayed.
 SWEEP_MARGIN = timedelta(seconds=60)
 SWEEP_LIMIT = 500
+PAYMENT_SWEEP_LIMIT = 100
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,6 +50,38 @@ class SweepExpiredReservations:
                 # Each publish may take 5 s to fail: 500 of them would hold a worker 40 minutes.
                 return SweepResult(enqueued, exc)
         return SweepResult(len(overdue))
+
+
+class SweepUnappliedPayments:
+    """Send process_payment again for the stored decisions that nobody has applied (ADR 0019).
+
+    A payment that was sent moves back, each time further, so the ones that always fail cannot
+    take every place of a run and keep the others waiting. It never gives up on any.
+    """
+
+    def __init__(self, transactions: Transactions, tasks: TaskDispatcher, clock: Clock) -> None:
+        self._transactions = transactions
+        self._tasks = tasks
+        self._clock = clock
+
+    async def execute(self) -> SweepResult:
+        async with self._transactions() as uow:
+            due = await uow.payments.due_ids(self._clock(), limit=PAYMENT_SWEEP_LIMIT)
+        enqueued = 0
+        try:
+            for payment_id in due:
+                await self._tasks.process_payment(payment_id)
+                enqueued += 1
+                # Only after the broker confirmed it: a payment that was not sent stays due.
+                await self._move_back(payment_id)
+        except InfrastructureError as exc:
+            return SweepResult(enqueued, exc)
+        return SweepResult(enqueued)
+
+    async def _move_back(self, payment_id: uuid.UUID) -> None:
+        # One transaction each: a failure loses nothing about the payments sent before it.
+        async with self._transactions() as uow:
+            await uow.payments.move_back(payment_id, now=self._clock())
 
 
 @dataclass(frozen=True, slots=True)

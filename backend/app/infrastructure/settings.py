@@ -117,6 +117,10 @@ class Settings(BaseSettings):
         "api",
     )
 
+    # The simulated payment provider (F2), in both runtimes. Off unless a deploy asks for it, and
+    # then checkout answers 503 and creates nothing (S-27).
+    fake_gateway_enabled: bool = False
+
     # Local only: where compose mounts ../lambdas read-only (02-architecture.md).
     lambda_handlers_dir: Path = Path("/lambdas")
 

@@ -12,6 +12,7 @@ from collections.abc import Iterable, Sequence
 from typing import Any, TextIO, override
 
 import structlog
+from celery.exceptions import WorkerLostError
 from structlog.typing import Processor
 
 from app.infrastructure.errors import ConfigurationError
@@ -43,6 +44,8 @@ THIRD_PARTY_LEVELS: dict[str, int] = {
     # Its INFO line ("Task ... succeeded in Xs: <repr(return value)>") is free text; TicketLab
     # writes its own task.succeeded line instead.
     "celery.app.trace": logging.WARNING,
+    # billiard, Celery's process pool: its INFO lines announce every child.
+    "multiprocessing": logging.WARNING,
 }
 # Description Celery gives an ordinary task failure (celery/app/trace.py, log_policy_unexpected).
 _TASK_FAILURE = "raised unexpected"
@@ -56,6 +59,37 @@ def drop_celery_task_failure(record: logging.LogRecord) -> bool:
     """
     data = getattr(record, "data", None)
     return not (isinstance(data, dict) and data.get("description") == _TASK_FAILURE)
+
+
+# celery/worker/request.py (Request.on_failure) and billiard/pool.py (Pool._join_exited_workers).
+_HANDLER_ERROR = "Task handler raised error: %r"
+_PROCESS_EXIT = "Process %r pid:%r exited with %r"
+
+
+def drop_celery_lost_process(record: logging.LogRecord) -> bool:
+    """Filter of `celery.worker.request`: drop its line for a lost process, and only that.
+
+    task.failed already reports it or, when its retry could not be sent, Celery's own "Failed to
+    retry task". The same message with another exception is logged nowhere else, so it passes.
+    """
+    args = record.args
+    return not (
+        record.msg == _HANDLER_ERROR
+        and isinstance(args, tuple)
+        and len(args) == 1
+        and isinstance(args[0], WorkerLostError)
+    )
+
+
+def lower_process_exit(record: logging.LogRecord) -> bool:
+    """Filter of `multiprocessing`: a pool process that exited is a WARNING.
+
+    The ERROR, if any, is the one of its task. The line stays because it has the signal, and it is
+    the only one when a process dies without a task. Other billiard errors keep their level.
+    """
+    if record.msg == _PROCESS_EXIT:
+        record.levelno, record.levelname = logging.WARNING, "WARNING"
+    return True
 
 
 # Loggers that libraries give their own handlers; they must propagate to the root handler instead.
@@ -214,6 +248,13 @@ def configure_logging(settings: Settings, *, secrets: Iterable[str] = ()) -> Non
         logging.getLogger(name).setLevel(max(level, logging.getLevelName(settings.log_level)))
     # Adding the same function twice is a no-op.
     logging.getLogger("celery.app.trace").addFilter(drop_celery_task_failure)
+    logging.getLogger("celery.worker.request").addFilter(drop_celery_lost_process)
+    # The handler goes on the logger itself: billiard turns propagation off when it first uses it,
+    # and without a handler Python prints its records to stderr, unformatted and unredacted (S-26).
+    pool = logging.getLogger("multiprocessing")
+    pool.handlers[:] = [handler]
+    pool.propagate = False
+    pool.addFilter(lower_process_exit)
 
     structlog.configure(
         processors=[

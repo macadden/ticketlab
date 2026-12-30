@@ -19,6 +19,7 @@ from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.adapters.celery_task_dispatcher import CeleryTaskDispatcher
+from app.adapters.fake_payment_gateway import FakePaymentGateway
 from app.adapters.redis_abandonment_counter import RedisAbandonmentCounter
 from app.adapters.redis_stock_counter import RedisStockCounter
 from app.adapters.structlog_audit_trail import StructlogAuditTrail
@@ -34,6 +35,7 @@ from app.infrastructure.settings import Settings
 from app.ports.abandonment import AbandonmentCounter
 from app.ports.audit import AuditTrail
 from app.ports.failures import FailureLog
+from app.ports.payments import PaymentGateway
 from app.ports.stock import StockCounter
 from app.ports.tokens import TokenVerifier
 
@@ -59,6 +61,9 @@ class Infrastructure(ABC):
         # The same adapters in both runtimes and no I/O to open, so they exist before start().
         self.audit_trail: AuditTrail = StructlogAuditTrail()
         self.failure_log: FailureLog = StructlogFailureLog()
+        self.payment_gateway: PaymentGateway = FakePaymentGateway(
+            enabled=settings.fake_gateway_enabled
+        )
         self._resources: SharedResources | None = None
         self._ready_lock = asyncio.Lock()
         self._ready_valid_until = 0.0

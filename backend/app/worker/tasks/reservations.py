@@ -8,6 +8,7 @@ import structlog
 from app.domain.ids import parse_id
 from app.infrastructure.celery_config import (
     EXPIRE_RESERVATION,
+    LOST_PROCESS_DELAY_S,
     MAX_COUNTDOWN_S,
     SWEEP_EXPIRED_RESERVATIONS,
 )
@@ -49,6 +50,7 @@ async def _expire(infrastructure: Infrastructure, reservation_id: uuid.UUID) -> 
     name=EXPIRE_RESERVATION,
     autoretry_for=(DependencyUnavailable, TransactionAborted),
     max_retries=3,
+    default_retry_delay=LOST_PROCESS_DELAY_S,
     retry_backoff=True,
     retry_backoff_max=MAX_COUNTDOWN_S,
     retry_jitter=True,
@@ -67,7 +69,9 @@ async def _sweep(infrastructure: Infrastructure) -> SweepResult:
         return await service.execute()
 
 
-@celery_app.task(name=SWEEP_EXPIRED_RESERVATIONS, max_retries=0)
+@celery_app.task(
+    name=SWEEP_EXPIRED_RESERVATIONS, max_retries=0, default_retry_delay=LOST_PROCESS_DELAY_S
+)
 def sweep_expired_reservations() -> None:
     started = time.perf_counter()
     runtime = current_runtime()

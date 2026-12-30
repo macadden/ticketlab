@@ -8,10 +8,11 @@ from typing import Any
 
 import pytest
 import sqlalchemy.exc
-from sqlalchemy import delete, insert, select, text, update
+from sqlalchemy import CheckConstraint, delete, insert, select, text, update
 from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
 
 from app.domain.ids import new_id
+from app.domain.payments import RefundReason
 from app.infrastructure.db.base import Base
 from app.infrastructure.db.engine import database_url
 from app.infrastructure.db.models import (
@@ -21,6 +22,7 @@ from app.infrastructure.db.models import (
     PaymentRow,
     ReservationItemRow,
     ReservationRow,
+    TicketRow,
     TicketTypeRow,
     UserRow,
 )
@@ -250,10 +252,156 @@ async def test_one_pending_payment_per_reservation(app_db: AsyncConnection) -> N
     buyer = await _user(app_db)
     reservation = await _reservation(app_db, buyer, await _event(app_db, buyer))
     first = await _payment(app_db, reservation)
-    await app_db.execute(update(PaymentRow).where(PaymentRow.id == first).values(status="REJECTED"))
+    rejected = {"status": "REJECTED", **DECIDED}
+    await app_db.execute(update(PaymentRow).where(PaymentRow.id == first).values(rejected))
     await _payment(app_db, reservation)  # a rejected payment does not block a new checkout
     with pytest.raises(sqlalchemy.exc.IntegrityError, match="uq_payments_reservation_pending"):
         await _payment(app_db, reservation)
+
+
+DECIDED = {
+    "raw_payload": {"status": "approved"},
+    "decided_at": STARTS_AT,
+    "payment_fingerprint": "c" * 64,
+}
+
+
+def _without(*names: str) -> dict[str, Any]:
+    """A PENDING payment due for its sweep whose decision lost these fields."""
+    return {k: v for k, v in DECIDED.items() if k not in names} | {"recover_at": STARTS_AT}
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {},
+        {**DECIDED, "recover_at": STARTS_AT},
+        {"status": "APPROVED", **DECIDED},
+        {"status": "REJECTED", **DECIDED},
+        {"status": "REFUNDED", "refund_reason": "limit_exceeded", **DECIDED},
+    ],
+)
+async def test_the_payments_the_code_writes_are_accepted(
+    app_db: AsyncConnection, values: dict[str, Any]
+) -> None:
+    buyer = await _user(app_db)
+    await _payment(app_db, await _reservation(app_db, buyer, await _event(app_db, buyer)), **values)
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        {"status": "APPROVED"},
+        {"status": "REJECTED"},
+        {"status": "REFUNDED", "refund_reason": "limit_exceeded"},
+    ],
+)
+async def test_a_payment_goes_from_checkout_to_its_end(
+    app_db: AsyncConnection, outcome: dict[str, str]
+) -> None:
+    # The statements of F2: checkout, store, process. A finished payment keeps its recovery date.
+    buyer = await _user(app_db)
+    payment = await _payment(app_db, await _reservation(app_db, buyer, await _event(app_db, buyer)))
+    for values in ({**DECIDED, "recover_at": STARTS_AT}, outcome):
+        await app_db.execute(update(PaymentRow).where(PaymentRow.id == payment).values(values))
+
+
+@pytest.mark.parametrize(
+    ("values", "constraint"),
+    [
+        ({"status": "REFUNDED", **DECIDED}, "ck_payments_refunded_has_reason"),
+        (
+            {"status": "APPROVED", "refund_reason": "limit_exceeded", **DECIDED},
+            "ck_payments_refunded_has_reason",
+        ),
+        (
+            {"status": "REFUNDED", "refund_reason": "changed_mind", **DECIDED},
+            "ck_payments_refund_reason",
+        ),
+        (_without("raw_payload"), "ck_payments_decision_is_complete"),
+        (_without("decided_at"), "ck_payments_decision_is_complete"),
+        (_without("payment_fingerprint"), "ck_payments_decision_is_complete"),
+        (_without("decided_at", "payment_fingerprint"), "ck_payments_decision_is_complete"),
+        (_without("raw_payload", "payment_fingerprint"), "ck_payments_decision_is_complete"),
+        (_without("raw_payload", "decided_at"), "ck_payments_decision_is_complete"),
+        ({"status": "APPROVED"}, "ck_payments_final_has_decision"),
+        ({"status": "REJECTED"}, "ck_payments_final_has_decision"),
+        (
+            {"status": "REFUNDED", "refund_reason": "limit_exceeded"},
+            "ck_payments_final_has_decision",
+        ),
+        (DECIDED, "ck_payments_unapplied_has_recover_at"),
+    ],
+)
+async def test_a_payment_the_code_cannot_explain_is_refused(
+    app_db: AsyncConnection, values: dict[str, Any], constraint: str
+) -> None:
+    buyer = await _user(app_db)
+    reservation = await _reservation(app_db, buyer, await _event(app_db, buyer))
+    with pytest.raises(sqlalchemy.exc.IntegrityError, match=constraint):
+        await _payment(app_db, reservation, **values)
+
+
+async def _ticket(db: AsyncConnection, **values: Any) -> uuid.UUID:
+    buyer = await _user(db)
+    event = await _event(db, buyer)
+    ticket_id = new_id()
+    await db.execute(
+        insert(TicketRow).values(
+            id=ticket_id,
+            reservation_id=await _reservation(db, buyer, event),
+            ticket_type_id=await _ticket_type(db, event),
+            holder_id=buyer,
+            jti=new_id(),
+            **values,
+        )
+    )
+    return ticket_id
+
+
+async def test_only_a_ticket_without_its_pdf_needs_a_recovery_date(app_db: AsyncConnection) -> None:
+    pending = await _ticket(app_db, status="PENDING_PDF", recover_at=STARTS_AT)
+    issued = update(TicketRow).where(TicketRow.id == pending).values(status="ISSUED")
+    await app_db.execute(issued)  # it keeps its date
+    await _ticket(app_db, status="ISSUED")
+    await _ticket(app_db, status="VOID")
+    with pytest.raises(sqlalchemy.exc.IntegrityError, match="ck_tickets_pending_has_recover_at"):
+        await _ticket(app_db, status="PENDING_PDF")
+
+
+async def test_the_checks_of_the_models_are_the_migrated_ones(migrated_stack: Stack) -> None:
+    """PostgreSQL rewrites each CHECK, so the model's goes through it too. Always rolled back."""
+    definition = "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = :name"
+    engine = create_async_engine(database_url(migrated_stack.settings, migrator=True))
+    model: dict[str, str] = {}
+    try:
+        async with engine.connect() as db:
+            rows = await db.execute(
+                text(
+                    "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint"
+                    " WHERE contype = 'c' AND connamespace = 'public'::regnamespace"
+                )
+            )
+            migrated = {name: check for name, check in rows}
+            for table in Base.metadata.sorted_tables:
+                await db.execute(text(f"CREATE TABLE probe_{table.name} (LIKE {table.name})"))
+                for check in table.constraints:
+                    if not isinstance(check, CheckConstraint):
+                        continue
+                    name = str(check.name)
+                    await db.execute(
+                        text(
+                            f"ALTER TABLE probe_{table.name}"
+                            f" ADD CONSTRAINT probe_{name} CHECK ({check.sqltext})"
+                        )
+                    )
+                    model[name] = (
+                        await db.scalars(text(definition), {"name": f"probe_{name}"})
+                    ).one()
+            await db.rollback()
+    finally:
+        await engine.dispose()
+    assert model == migrated
 
 
 # `alembic check` compares neither CHECK constraints nor partial index conditions, so the migrated
@@ -266,6 +414,8 @@ async def test_one_pending_payment_per_reservation(app_db: AsyncConnection) -> N
         ("payments", "ck_payments_status", {"PENDING", "APPROVED", "REJECTED", "REFUNDED"}),
         ("tickets", "ck_tickets_status", {"PENDING_PDF", "ISSUED", "VOID"}),
         ("payments", "ck_payments_currency", {"ARS"}),
+        # From the enum: a new reason without its migration fails here, not on the first refund.
+        ("payments", "ck_payments_refund_reason", {reason.value for reason in RefundReason}),
     ],
 )
 async def test_enumerated_checks(
@@ -278,7 +428,7 @@ async def test_enumerated_checks(
         ),
         {"name": constraint, "table": table},
     )
-    assert set(re.findall(r"'([A-Z_]+)'", definition or "")) == allowed
+    assert set(re.findall(r"'([A-Za-z_]+)'", definition or "")) == allowed
 
 
 @pytest.mark.parametrize("quantity", [0, 7])
@@ -303,10 +453,14 @@ async def test_partial_index_conditions(app_db: AsyncConnection) -> None:
         "uq_reservations_buyer_event_held",
         "uq_payments_reservation_pending",
         "ix_outbox_events_unpublished",
+        "ix_payments_recover_at",
+        "ix_tickets_recover_at",
     }
     assert "'HELD'" in conditions["uq_reservations_buyer_event_held"]
     assert "'PENDING'" in conditions["uq_payments_reservation_pending"]
     assert "published_at IS NULL" in conditions["ix_outbox_events_unpublished"]
+    assert "'PENDING'" in conditions["ix_payments_recover_at"]
+    assert "'PENDING_PDF'" in conditions["ix_tickets_recover_at"]
 
 
 async def test_server_defaults(app_db: AsyncConnection) -> None:
@@ -319,6 +473,13 @@ async def test_server_defaults(app_db: AsyncConnection) -> None:
         select(TicketTypeRow.sold, TicketTypeRow.held).where(TicketTypeRow.id == ticket_type)
     )
     assert tuple(stock.one()) == (0, 0)
+    buyer = await _user(app_db)
+    reservation = await _reservation(app_db, buyer, event)
+    payment = await _payment(app_db, reservation)
+    ticket = await _ticket(app_db, status="PENDING_PDF", recover_at=STARTS_AT)
+    for row_type, row_id in ((PaymentRow, payment), (TicketRow, ticket)):
+        attempts = select(row_type.recovery_attempts).where(row_type.id == row_id)
+        assert await app_db.scalar(attempts) == 0
 
 
 async def test_an_outbox_event_needs_a_payload(app_db: AsyncConnection) -> None:

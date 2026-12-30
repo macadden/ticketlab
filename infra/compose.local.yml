@@ -106,6 +106,8 @@ services:
       TICKETLAB_SERVICE_NAME: api
       # Signs dev tokens; only the API holds it, never the workers (S-14, S-15).
       TICKETLAB_JWT_DEV_SECRET: ${TICKETLAB_JWT_DEV_SECRET:?set TICKETLAB_JWT_DEV_SECRET in infra/.env}
+      # The simulated payment provider; without it checkout answers 503 (F2).
+      TICKETLAB_FAKE_GATEWAY_ENABLED: "true"
     volumes:
       - ../lambdas:/lambdas:ro
     ports:
@@ -136,6 +138,30 @@ services:
       api:
         condition: service_started
     mem_limit: 768m
+    logging: *logging
+
+  # Payments never wait behind anything else (docs/spec/05-async.md, "Queues and workers"). The
+  # same secrets as worker-default: no DDL credential and no dev token key (S-11, S-14).
+  worker-payments:
+    image: ticketlab-backend:local
+    pull_policy: never
+    command: ["celery", "-A", "app.worker.celery_app", "worker", "-Q", "payments", "-c", "2", "--loglevel", "INFO"]
+    environment:
+      <<: *backend-env
+      TICKETLAB_SERVICE_NAME: worker-payments
+    volumes:
+      - ../lambdas:/lambdas:ro
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A app.worker.celery_app inspect ping --timeout 5 --destination celery@$$HOSTNAME"]
+      interval: 30s
+      timeout: 15s
+      retries: 3
+      start_period: 20s
+    depends_on:
+      <<: *backend-depends
+      api:
+        condition: service_started
+    mem_limit: 512m
     logging: *logging
 
   beat:

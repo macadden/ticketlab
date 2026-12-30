@@ -22,6 +22,7 @@ def running_worker(
     env: Mapping[str, str],
     *,
     network: Network | None = None,
+    service: str = "worker-default",
     probe_tasks: bool = False,
     flags: str = "",
 ) -> Iterator[DockerContainer]:
@@ -30,13 +31,13 @@ def running_worker(
         # Reaches a throwaway container by its host port, on Docker Desktop and on Linux.
         .with_kwargs(extra_hosts={"host.docker.internal": "host-gateway"})
         .with_env("TICKETLAB_LOG_FORMAT", "json")
-        .with_env("TICKETLAB_SERVICE_NAME", "worker-default")
+        .with_env("TICKETLAB_SERVICE_NAME", service)
     )
     if network is not None:
         container = container.with_network(network)
     for name, value in env.items():
         container = container.with_env(name, value)
-    queues = ",".join(worker_queues()["worker-default"])
+    queues = ",".join(worker_queues()[service])
     include = ""
     if probe_tasks:
         container = container.with_volume_mapping(str(PROBE_DIR), "/probe", "ro").with_env(

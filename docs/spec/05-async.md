@@ -16,7 +16,7 @@ business logic of its own (`10-design.md`).
   a per-process `asyncio.Runner` created in `worker_process_init` (`02-architecture.md`, ADR 0011).
   Never `asyncio.run()` per task and never an engine created at import time.
 - `task_serializer="json"`, `accept_content=["json"]`, `task_acks_late=True`,
-  `task_reject_on_worker_lost=True`, `task_acks_on_failure_or_timeout=False`, `worker_prefetch_multiplier=1`,
+  `task_reject_on_worker_lost=True`, `task_retry_on_worker_lost=True`, `task_acks_on_failure_or_timeout=False`, `worker_prefetch_multiplier=1`,
   `worker_hijack_root_logger=False`, `timezone="UTC"`.
 - A child whose `worker_process_init` fails exits (`SystemExit(78)`, EX_CONFIG) before taking any
   task: Celery swallows exceptions raised by signal receivers, and a child without its runtime would
@@ -31,22 +31,32 @@ business logic of its own (`10-design.md`).
   final failure reject the message without requeue so it reaches `dead_letter`. An integration test
   asserts that a task failing after its last retry lands in `dead_letter`. The setting is deprecated
   for Celery 6.0 and removed in 7.0; `task_acks_on_failure` and `task_acks_on_timeout` replace it.
-- Two failures do not reach `dead_letter`, and their message is requeued without limit: a task over
-  a hard time limit, so no task sets one until this is decided; and a task whose process dies
-  (`task_reject_on_worker_lost=True`), which also logs no `task.failed`. A task that kills its
-  worker every time therefore loops forever: open decision in Day 4 (`09-roadmap.md`).
+- A task whose process dies is sent again and counted against `max_retries`, after its
+  `default_retry_delay`: every task sets `LOST_PROCESS_DELAY_S` (4 s). With 3 retries it runs 4 times and ends in
+  `dead_letter` with one `task.failed`; on `periodic`, with none, it runs once and is dropped (measured;
+  ADR 0020).
+- Three failures do not reach `dead_letter`, and their message is requeued without limit: a task over
+  a hard time limit, so no task sets one until this is decided; a task that takes its whole
+  container down, which nobody counts (accepted risk in `11-security.md`); and a task that raises
+  `MemoryError`, which stops the whole worker, again after each restart (measured, ADR 0020; open until Day 4C).
 - A retry is a new message. If RabbitMQ refuses it, Celery rejects the original, which goes to
-  `dead_letter` at once, whatever retries were left. Expiry recovers through the sweep;
-  `process_payment` has no such recovery yet (open decision in Day 4).
+  `dead_letter` at once, whatever retries were left. Expiry and payments recover through their sweeps
+  ("Tasks" below), which send a new message and leave the one in `dead_letter` for inspection.
 - RabbitMQ's default consumer acknowledgement timeout is 30 minutes; no message waits in a worker for
   anything near it ("Waiting" below). Work due at a far date, such as the waiting-room draw at
   `on_sale_at` (iteration 2), is found by a Beat task that polls for it (`draw_due_queues`).
 - The worker has no socket timeouts, so under a RabbitMQ memory or disk alarm a publish of its own (a
   retry, a heartbeat) waits until the alarm ends. Measured for 51 s: the whole worker stops, then
   everything resumes and nothing reaches `dead_letter`. With short timeouts instead, the retry fails
-  and its task goes to `dead_letter` with retries left. An alarm longer than the 30-minute timeout
-  only means redelivery. An early `expire_reservation` sends itself again through the dispatcher, whose
-  1 s timeouts do apply: that attempt fails, and Celery's retry of it waits like any other. Revisit on Day 4 for `process_payment`.
+  and its task goes to `dead_letter` with retries left. After about 3 minutes of alarm (measured:
+  178 s) RabbitMQ closes the worker's connection and redelivers its unacknowledged messages. A task that
+  is still running can then run twice at once, which its guards must allow. The likely cause is missed
+  heartbeats while the worker is blocked; this is not proved. An early `expire_reservation` sends itself
+  again through the dispatcher, whose 1 s timeouts do apply: that attempt fails, and Celery's retry of it waits like any other.
+  `process_payment` publishes nothing of its own, so only its retry, sent by Celery, can wait for the alarm. If its
+  message is redelivered while the first run is still going, the second run waits for the advisory lock, at most
+  5 s (`statement_timeout`; then it is retried). It ends as `task.noop` if the first run committed, and applies the
+  decision if it did not.
 
 ## Waiting
 
@@ -57,8 +67,8 @@ that limit for each waiting message, but RabbitMQ 4 denies the global QoS this n
 takes a process out of service: four 10-minute timers would stop `default`. 16 s is the longest wait the
 tasks below need (the fifth exponential retry). Every retrying task sets `retry_backoff=True` and
 `retry_backoff_max=MAX_COUNTDOWN_S`: Celery's defaults are 600 s, and 180 s for a retry without backoff
-or a manual `self.retry()`. `tests/unit/test_long_waits.py` checks every dispatcher method and every
-task's retries.
+or a manual `self.retry()`. The wait after a lost process is `default_retry_delay`, not the backoff.
+`tests/unit/test_long_waits.py` checks every dispatcher method and, for every task, its retries and that value.
 
 Longer waits happen in RabbitMQ, in queues no worker consumes and that are not in `task_queues`
 (ADR 0016). Their messages carry no countdown, ETA or `expiration`:
@@ -105,7 +115,8 @@ dropped, because the next one replaces it.
 
 RabbitMQ drops expired messages only at the head of a queue, so a 300 s message keeps expired 60 s ones
 behind it. After one hour without a worker (measured with times scaled 100 times) at most 8 messages
-waited, and 38 to 39 with `relay_outbox` every 10 s. A worker that arrives late gets only the few that have
+waited, and 38 to 39 with `relay_outbox` every 10 s. That was with two tasks; `sweep_unapplied_payments` adds at
+most about 5 more (calculated: the 60 s messages behind one of 300 s). A worker that arrives late gets only the few that have
 not expired, 0 to 4 when measured: RabbitMQ drops the others, and the worker's own check of `expires` is a second barrier.
 
 Nothing reports a queue without a consumer, and Beat's healthcheck does not see it.
@@ -141,7 +152,8 @@ recovers by itself without a failed request (`tests/integration/test_redis_recov
 | --- | --- | --- | --- | --- |
 | `expire_reservation(reservation_id)` | default | After reserving, once `expires_at` arrives ("Waiting" above); `sweep_expired_reservations` | 3, exponential | Acts only if status is `HELD` and `expires_at <= now`; `HELD` but early → send again with the time left |
 | `sweep_expired_reservations()` | periodic | Beat, every 60 s | none (next run retries) | Only enqueues `expire_reservation` for `HELD` rows with `expires_at < now - 60 s` (limit 500 per run, oldest first) |
-| `process_payment(provider_ref, status, amount_cents, currency, payment_fingerprint)` | payments | Webhook | 5, exponential | Payment terminal status; advisory lock per (event, fingerprint), then row locks payment → reservation, with every state condition re-checked under them (F2) |
+| `process_payment(payment_id)` | payments | Webhook, after storing the decision | 3, exponential | Only a `PENDING` payment with a stored decision, checked again under its row lock; advisory lock per (event, fingerprint), then row locks payment → reservation, with every state condition re-checked under them (F2) |
+| `sweep_unapplied_payments()` | periodic | Beat, every 60 s | none (next run retries) | Only enqueues `process_payment` for `PENDING` payments with a stored decision and `recover_at <= now` (limit 100 per run, oldest first), then moves each one back if it is still `PENDING` (ADR 0019) |
 | `generate_ticket_pdf(ticket_id)` | tickets | Reservation confirmed | 3 | Only if `PENDING_PDF`; deterministic S3 key |
 | `send_fake_webhook(payment_id, decision, test_card)` | default | Fake gateway decision | 3 | Deduplicated downstream by `process_payment` |
 | `relay_outbox()` | periodic | Beat, every 10 s | none (next run retries) | `published_at` + `FOR UPDATE SKIP LOCKED`, batches of 100 in `created_at` order |
@@ -172,17 +184,26 @@ hold a worker process for 40 minutes; it logs how many were confirmed and fails 
 the rest still overdue, and a reservation sent twice is harmless. The margin is longer than the 31 s
 that a healthy short hold can take, so a sweep that finds something means lost or delayed timers.
 
+`sweep_unapplied_payments` works the same way on the payments whose decision is stored and not applied
+(ADR 0019), with one difference: after the broker confirms each message, the payment moves back in a
+transaction of its own, if it is still `PENDING`. `recover_at` becomes `now + least(60 s * 2^least(attempts, 6), 1 h)`
+and `recovery_attempts` grows by one. So payments that always fail cannot fill every run and keep the others
+waiting, and none is ever given up. It stops at the first failure of RabbitMQ or PostgreSQL, and a payment row
+that somebody holds for more than 5 s (`statement_timeout`) counts as one; a payment
+that was not confirmed stays due. A payment sent twice, by two runs at once or because the move was lost, ends as
+`task.noop`. The new message carries the `correlation_id` of the sweep, not that of the webhook.
+
 Locks are always taken in the same order to avoid deadlocks: payment → reservation → (iteration 2)
 `queue_entries` → ticket types in `ticket_type_id` order; from iteration 2, identity verification → user (F9). Advisory locks (per
 identity and event in F1, per fingerprint and event in F2, per event for the waiting room in F8) are
 transaction-scoped and always taken before any row lock, with no exceptions. When the key needs data
 from a row, the transaction reads it first without a lock, only if it cannot change (F2 reads
-`event_id`), and re-checks every state condition once the row locks are held.
+`event_id` and the stored decision), and re-checks every state condition once the row locks are held.
 
 | Advisory lock | Key | Mode | Taken by | Then |
 | --- | --- | --- | --- | --- |
 | Purchase limit per identity (F1) | `hashtextextended(:event_id \|\| ':' \|\| :identity_hash, 0)` | exclusive (`pg_advisory_xact_lock`) | `POST /reservations` | the buyer's `HELD` reservation `FOR UPDATE` (a returned row answers 409 `reservation_already_active`) → (queued events, iteration 2) the caller's `queue_entries` row `FOR SHARE` → ticket types in `ticket_type_id` order → insert `reservations` |
-| Purchase limit per payment method (F2) | `hashtextextended(:event_id \|\| ':' \|\| :payment_fingerprint, 0)` | exclusive (`pg_advisory_xact_lock`) | `process_payment`, after reading `event_id` without locks | payment row → reservation row → ticket types in `ticket_type_id` order; every state condition re-checked under the locks |
+| Purchase limit per payment method (F2) | `hashtextextended(:event_id \|\| ':' \|\| :payment_fingerprint, 0)` | exclusive (`pg_advisory_xact_lock`) | `process_payment`, after reading `event_id` and the stored decision without locks | payment row → reservation row → ticket types in `ticket_type_id` order; every state condition re-checked under the locks |
 | Waiting room per event (F8, iteration 2) | `hashtextextended('wr:' \|\| :event_id, 0)` | shared (`pg_advisory_xact_lock_shared`) for join and rejoin; exclusive (`pg_advisory_xact_lock`) for the draw | `POST /queue`, `DrawWaitingRoom` | join: insert the `queue_entries` row; rejoin: that row `FOR UPDATE`, then its update; draw: event row `FOR NO KEY UPDATE`, then `queue_entries` rows |
 
 Key spaces: the waiting-room key hashes a string that starts with `wr:`, while the purchase-limit
@@ -208,8 +229,14 @@ Reservation order (F1), checked pair by pair for cycles:
   events) its `queue_entries` row `FOR SHARE` → ticket types in `ticket_type_id` order → insert.
 - `expire_reservation` and the buyer cancellation: the reservation row → ticket types in
   `ticket_type_id` order.
+- Checkout (F2 step 1): the reservation row `FOR UPDATE` → insert into `payments`. It reads the
+  existing payment without a lock and never waits for a payment row: `process_payment` holds that row
+  while it waits for the reservation, so a checkout that wanted both would deadlock with it.
+- Storing a decision (the webhook, F2 step 4): the payment row, in one `UPDATE`, and nothing else.
 - `process_payment`: fingerprint advisory lock → payment row → reservation row → ticket types in
   `ticket_type_id` order.
+- `sweep_unapplied_payments`: the payment row, in one `UPDATE` per transaction, and nothing else. Its
+  read takes no lock.
 
 No pair waits on the other in opposite orders. A reservation waits for another transaction's
 reservation row only in step 7.2, when it holds nothing but its identity advisory lock, which
@@ -263,8 +290,8 @@ Rule for any code: **whatever raises the units available, in PostgreSQL or in Re
 exceptions, loading a missing key and the shortage correction above, are safe because the units they
 add count as a real excess if they were in flight (proof in ADR 0017).
 
-`lock:reconcile` keeps runs from overlapping. It holds a random token and only its owner deletes it; a run that
-does not get it ends as `task.noop`.
+`lock:reconcile` keeps runs from overlapping for up to 60 s. It holds a random token and only its owner deletes it; a run
+that does not get it ends as `task.noop`. The corrections are also safe without it (ADR 0017).
 
 ## Redis keys
 

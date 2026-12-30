@@ -31,6 +31,7 @@ EXIT_RUNTIME_NOT_STARTED = 78
 celery_app = Celery(
     "ticketlab",
     include=[
+        "app.worker.tasks.payments",
         "app.worker.tasks.reservations",
         "app.worker.tasks.stock",
         "app.worker.tasks.system",

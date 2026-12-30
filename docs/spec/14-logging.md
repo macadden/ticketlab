@@ -99,7 +99,7 @@ fail the test suite (see Implementation).
 | `http_method`, `route`, `status`, `duration_ms`, `response_bytes`, `user_agent` | access | `route` is the full route template, router prefixes included (`/api/v1/reservations/{id}`), never the raw path or query string, and `<unmatched>` when no route matched; `status` is 499 when the client disconnected before any response started (never sent to anyone); `user_agent` truncated to 200 characters |
 | `error_code`, `exc_type`, `exc_info` | errors | Problem `code` from `15-errors.md`; exception class name; stack trace only at ERROR and above |
 | `task_name`, `task_id`, `queue`, `attempt`, `max_retries`, `countdown_s` | workers | Celery metadata |
-| `dependency` | dependency events | `postgres`, `redis`, `rabbitmq`, `opensearch`, `dynamodb`, `s3`, `secrets_manager`, `eventbridge` |
+| `dependency` | dependency events | `postgres`, `redis`, `rabbitmq`, `opensearch`, `dynamodb`, `s3`, `secrets_manager`, `eventbridge`, `payment_gateway` |
 
 PCI DSS 10.2.2 coverage: user identification (`actor_id`), type of event (`event`, `action`), date
 and time (`timestamp`), success, failure or unknown (`outcome`), origination (`ip_hash`, `service`,
@@ -187,8 +187,11 @@ Additional rules:
    own task id; ours survives retries (ADR 0015). `task_prerun` clears the context and binds it as
    `correlation_id`, or a new id when the header is missing or not a UUID, together with `task_name`,
    `task_id`, `queue`, `attempt` (1 on the first run) and `max_retries`; `task_postrun` clears the
-   context. When a retry cannot be published, Celery reports the failure from its main process
-   without the request: that `task.failed` carries only `task_name` and `task_id`.
+   context. Celery handles a lost process in its main process, where nothing is bound, so
+   `task.retry_scheduled` and `task.failed` take the same fields from the message; a lost Beat task has
+   no `correlation_id`, because its message carries none (ADR 0020). When a retry cannot be published after an
+   exception, Celery reports the failure from its main process without the request: that `task.failed` carries only
+   `task_name` and `task_id`.
 4. Outbox: `outbox_events.correlation_id` is written in the same transaction as the state change;
    `relay_outbox` copies it into the EventBridge `Detail` (`03-domain.md`). Lambdas bind it from the
    event; `checkin` uses the API Gateway `requestContext.requestId`.
@@ -209,7 +212,7 @@ WARNING keeps its meaning.
 | `app.started` (sec `sys_startup`) | INFO | — | Process ready; logs `service`, `env`, `version`, `adapter_family` (`local` or `aws`); never configuration values |
 | `app.stopped` (sec `sys_shutdown`) | INFO | — | Graceful shutdown |
 | `config.invalid` | CRITICAL | error | Missing or contradictory settings; `fields` (setting names) and `types` (validation error types), or a `reason` code, never values; the process exits with status 78, `EX_CONFIG` (fail closed). The line is written directly as JSON by logger `ticketlab.startup`, through the same redaction and escaping, whatever the configured format |
-| `dependency.unavailable` | ERROR | error | A dependency times out or refuses connections; field `dependency` |
+| `dependency.unavailable` | ERROR | error | A dependency times out or refuses connections, or the payment gateway is switched off (`fake_gateway_enabled`, F2 step 1); field `dependency` |
 | `dependency.recovered` | INFO | — | First success after `dependency.unavailable` |
 | `http.request.completed` | INFO | — | Access line for every request except the two health routes (`/api/v1/health`, `/api/v1/health/ready`), excluded by matched route template, never by path prefix |
 | `error.unhandled` | ERROR | error | Last-resort API handler; stack trace included (`15-errors.md`) |
@@ -234,14 +237,15 @@ WARNING keeps its meaning.
 | `door_staff.granted`, `door_staff.revoked` (sec `authz_change`) | INFO | success | CU-15; `resource_id` is the event id; the email is never logged |
 | `reservation.created` | INFO | success | F1; `quantity` (units in total) and `total_cents` |
 | `reservation.replayed` | INFO | success | Same `Idempotency-Key` and same request: stored reservation returned |
-| `reservation.rejected` | INFO | failure | `stock_unavailable`, `reservation_already_active`, `ticket_limit_exceeded`, `event_not_on_sale`, `unknown_ticket_type` in `reason`; `reservation_not_held` with `action` `reservation.cancel` when the buyer cancels one that is `CONFIRMED` or `EXPIRED` |
+| `reservation.rejected` | INFO | failure | `stock_unavailable`, `reservation_already_active`, `ticket_limit_exceeded`, `event_not_on_sale`, `unknown_ticket_type` in `reason`; `reservation_not_held` with `action` `reservation.cancel` when the buyer cancels one that is `CONFIRMED` or `EXPIRED`; `reservation_not_held` or `reservation_expired` with `action` `payment.checkout` when a checkout is refused |
 | `reservation.cancelled` | INFO | success | Buyer cancels; counts as an abandonment (S-23). Once per reservation: repeating the `DELETE` changes nothing and writes no second event, only its access line |
 | `reservation.expired` | INFO | success | `expire_reservation` |
 | `reservation.confirmed` | INFO | success | `process_payment` |
 | `payment.checkout_started` | INFO | success | F2 step 1; `replayed=true` when the existing `PENDING` payment is returned |
-| `payment.webhook_accepted` | INFO | success | Signature valid, task enqueued |
-| `payment.approved`, `payment.rejected`, `payment.refunded` | INFO | success | Gateway outcome applied |
-| `payment.unknown` | WARNING | failure | `provider_ref` not found |
+| `payment.webhook_accepted` | INFO | success | The decision is stored (F2 step 4). It does not say that the task was enqueued: a failure there is its own `dependency.unavailable` |
+| `payment.approved`, `payment.rejected`, `payment.refunded` | INFO | success | Gateway outcome applied; a refund carries its `refund_reason` in `reason` |
+| `payment.decision_conflict` | WARNING | failure | The provider sent a decision different from the one stored; the first one wins (ADR 0019) |
+| `payment.unknown` | WARNING | failure | `provider_ref` not found; field `provider_ref`, logged only after it parses as a UUID |
 | `payment.mismatch` | WARNING | failure | Approved amount or currency differs (S-03); the payment is refunded, so `payment.refunded` follows |
 | `payment.limit_exceeded` | WARNING | failure | Per payment method limit (S-22); the payment is refunded, so `payment.refunded` follows |
 | `ticket.issued` | INFO | success | PDF stored |
@@ -262,7 +266,7 @@ WARNING keeps its meaning.
 | `queue.rejoined` | INFO | success | Iteration 2, F8 step 9: an unused admission token expired, the identity moved to the back and its entry's admission columns were cleared |
 | `admission.issued` | INFO | success | Iteration 2, F8 step 7: the first admission token of a queue entry was issued; never the token or its `jti` |
 | `queue.drawn` | INFO | success | Iteration 2, F8 step 4; `actor_type` `system`, `resource_id` the event id, `count` |
-| `commit.outcome_unknown` | WARNING | unknown | Any operation above that stores a change, when its COMMIT was sent and never answered, or the request was cancelled while waiting (`CommitOutcomeUnknown`, `15-errors.md`). It takes the place of the success event. `action` says what was attempted; the actor and the resource are those of the success event, and of its own fields only `subject_hash` is kept, from a fixed list. Nothing is recorded when there was nothing to store. After `user.provision` the `users.id` may not exist: `subject_hash` links the attempts. Not to be confused with `payment.unknown`, which is a `failure` |
+| `commit.outcome_unknown` | WARNING | unknown | Any operation above that stores a change, when its COMMIT was sent and never answered, or the request was cancelled while waiting (`CommitOutcomeUnknown`, `15-errors.md`). It takes the place of the success event. `action` says what was attempted; the actor and the resource are those of the success event (the first one, if there are several), and of its own fields only `subject_hash` is kept, from a fixed list. Nothing is recorded when there was nothing to store. After `user.provision` the `users.id` may not exist: `subject_hash` links the attempts. Not to be confused with `payment.unknown`, which is a `failure` |
 | `role.granted` (sec `privilege_permissions_changed`) | WARNING | success | `scripts/grant_organizer.py`; WARNING on purpose, privilege changes are always reviewed |
 
 ### Security failures (audit)
@@ -285,7 +289,7 @@ WARNING keeps its meaning.
 | --- | --- | --- | --- |
 | `task.succeeded` | INFO | success | Task finished and changed state; `duration_ms` |
 | `task.noop` | INFO | success | Idempotency guard: already processed, not `HELD`, not `PENDING_PDF`; also a reservation that is not due yet and was sent again |
-| `task.retry_scheduled` | WARNING | failure | Transient error; `attempt`, `countdown_s`, `exc_type` |
+| `task.retry_scheduled` | WARNING | failure | Transient error, or the process died (`exc_type` is `WorkerLostError`); `attempt`, `countdown_s`, `exc_type` |
 | `task.failed` | ERROR | error | Out of retries or non-retryable unexpected error; message dead-lettered, or dropped on `periodic`, where the next run replaces it (`05-async.md`) |
 | `outbox.relayed` | INFO | success | Only when the batch was not empty; `count` |
 | `outbox.publish_failed` | ERROR | error | `attempts` increased |
@@ -293,6 +297,7 @@ WARNING keeps its meaning.
 | `stock.drift_corrected` | WARNING | success | `reconcile_stock` changed a Redis counter; `ticket_type_id`, `delta` (units added, or removed if negative). `+n` followed by `-n` means work in flight, not drift (ADR 0017) |
 | `queue.cache_rebuilt` | WARNING | success | Iteration 2: `queue_drawn_at` was set but `wr:{event_id}:drawn` was missing (Redis restarted, or the draw died after committing), so the sorted set was rebuilt from `queue_entries` (F8); `count` |
 | `reservation.sweep_enqueued` | INFO | success | `sweep_expired_reservations` found overdue `HELD` rows; `count` sent to the broker (only when not zero). A non-zero count means timer messages are being lost or delayed |
+| `payment.sweep_enqueued` | INFO | success | `sweep_unapplied_payments` found `PENDING` payments whose stored decision was not applied; `count` sent to the broker (only when not zero) |
 | `event.schema_invalid` | WARNING | failure | Lambda received an event with the wrong `source` or detail schema (S-13) |
 | `notification.stored`, `notification.duplicate` | INFO | success | `notifications` Lambda |
 | `search.indexed`, `search.version_conflict` | INFO | success | `search_indexer`; a version conflict is success (S-13) |
@@ -331,10 +336,16 @@ WARNING keeps its meaning.
   `celery.app.trace` WARNING (its INFO line prints the task's return value; TicketLab logs
   `task.succeeded` itself). A filter on `celery.app.trace` drops Celery's own ERROR record of a
   failed task (recognised by its `data`), because `task.failed` already reports it; every other
-  record of that logger is kept.
+  record of that logger is kept. A filter on `celery.worker.request` drops "Task handler raised error" only when
+  its exception is `WorkerLostError`: `task.failed` already reports that loss or, when its retry could not be sent,
+  Celery's own "Failed to retry task" (ERROR). The same message with another exception is kept.
+- `multiprocessing` (billiard, Celery's process pool) is at WARNING and has our handler itself: billiard turns its
+  propagation off, and without a handler Python prints its records to stderr, unformatted and unredacted. Its
+  "Process ... exited with ..." is lowered to WARNING, because the ERROR is the one of the task; it stays because it has
+  the signal and is the only line when a process dies without a task. Its other errors keep their level.
 - `filter_allowed_keys` keeps only keys from the schema above and the per-event fields declared in
   `app/infrastructure/logging/events.py` (`adapter_family`; `fields`, `types`; `count`; `attempts`;
-  `ticket_type_id`, `delta`; as listed in the catalogue rows). An unknown key is dropped; with
+  `ticket_type_id`, `delta`; `replayed`; `provider_ref`; as listed in the catalogue rows). An unknown key is dropped; with
   `settings.log_strict=True` it raises in the caller, naming the key but never its value.
   `log_strict` defaults to `False` everywhere, only the test fixtures turn it on
   (`tests/factories.py`), and `AwsInfrastructure` refuses it at startup.
@@ -371,8 +382,11 @@ WARNING keeps its meaning.
   recorded through `AuditTrail` instead, never both. A dependency failure that a service absorbs
   goes through the `FailureLog` port, which calls the same `log_handled_error` (`15-errors.md`).
 - A transaction that writes is opened with `audited_change` (`app/services/changes.py`), and the
-  service declares its success event inside it. After the COMMIT the helper records that event, or
-  `commit.outcome_unknown`. It awaits nothing, so a cancelled request leaves the line too.
+  service declares its events inside it, with one call to `change.stores(first, *others)`: at least one success and,
+  before it, the failure that explains it, if any (`payment.mismatch`, then `payment.refunded`). After the
+  COMMIT the helper records them in that order. After an unknown COMMIT it records the failures as they are, because
+  they were found anyway, and one `commit.outcome_unknown` in place of the successes. It awaits nothing, so a
+  cancelled request leaves the lines too.
 - Logging must never break a request: a failing processor falls back to a minimal line
   (`timestamp`, `level`, `event`, `request_id`) and never raises into application code. Only
   `log_strict=True` (tests) lets the failure surface.
@@ -492,10 +506,12 @@ Logging is tested like any other behaviour. Tests live in `backend/tests/logging
 | `test_ip_hash.py` | `ip_hash` from the socket peer locally (never `X-Forwarded-For`) and from `CloudFront-Viewer-Address` in `aws` (IPv4, IPv6 with and without brackets as its /64, IPv4-mapped); no `ip_hash` when the origin check failed |
 | `test_log_injection.py` | A `User-Agent` with CR, LF, NUL, NEL and ANSI escapes produces one line with the characters escaped, for both renderers; `U+2028`/`U+2029` are escaped; long values and stack traces are capped |
 | `tests/integration/test_expiry_worker.py` | A reservation request's `request_id` appears as `correlation_id` in the `expire_reservation` task log, on every tick, and in the outbox row (it needs the real worker, so it lives with the integration tests and carries the `logging` marker) |
-| `test_task_logging.py` | Task context bound before and cleared after each task; a missing or foreign correlation id is replaced; `task.retry_scheduled` and `task.failed` with their fields; only Celery's duplicate of the task failure is dropped. `tests/integration/test_dead_letter.py` checks the same on a real worker: one retry, exactly one ERROR line, one `correlation_id` |
+| `tests/integration/test_payment_worker.py`, `tests/integration/test_payment_recovery_worker.py` | Real workers: `process_payment` keeps the `correlation_id` of its message in its audit lines and its outbox row; a payment recovered by the sweep carries the sweep's; a bug leaves one `task.failed` and no audit line |
+| `tests/integration/test_payment_decision.py` | No outcome of storing a decision, a database error included, logs the card or the payload (S-26) |
+| `test_task_logging.py` | Task context bound before and cleared after each task; a missing or foreign correlation id is replaced; `task.retry_scheduled` and `task.failed` with their fields; only Celery's duplicates of a task failure and of a lost process are dropped; a lost process whose retry cannot be sent leaves one ERROR; a pool process that exits is a WARNING in the log format. `tests/integration/test_dead_letter.py` checks the same on a real worker: one retry, exactly one ERROR line, one `correlation_id`; `tests/integration/test_lost_process.py` does it for a process that is killed |
 | `test_levels.py` | A 404 logs no WARNING or ERROR; a forced exception logs exactly one `error.unhandled` at ERROR and answers the 500 with `request_id` only; a handled `DependencyUnavailable` logs once without a stack trace; a failing processor falls back to the minimal line |
 | `test_unknown_outcome.py` | The `commit.outcome_unknown` line is WARNING, has no `security_event` and matches no metric filter of this file |
-| `tests/unit/test_audited_change.py`, `tests/unit/test_audited_transactions.py` | Which end of a transaction leaves which event; the unknown event keeps only the listed fields; only the listed use cases open a transaction without `audited_change`, and a success is declared only inside `stores(...)` |
+| `tests/unit/test_audited_change.py`, `tests/unit/test_audited_transactions.py` | Which end of a transaction leaves which events; the unknown event keeps only the listed fields; only the listed use cases open a transaction without `audited_change`, and a success is declared only inside `stores(...)` |
 | `tests/integration/test_unknown_commit.py` | Every audited operation with a COMMIT stored, not stored and cancelled leaves one `commit.outcome_unknown`; none when nothing would change; the API answers the same 503 with one audit line and one error line. `test_expiry_worker.py` links an unknown expiry to its `task.noop` retry by `correlation_id` |
 | `test_startup.py` | Invalid settings log one `config.invalid` line (names and types, no values) and exit 78; `AwsInfrastructure` refuses `DEBUG`, `console` and `log_strict` |
 | `test_fail_closed.py` | `configure_logging` and the Celery main process refuse unsafe aws logging; an aws API in console format still writes `config.invalid` as JSON; a crash while configuring logging exits 78; a worker child exits even if its error log call raises; `log_context` cannot override `outcome` or `error_code`; `celery.app.trace` is at WARNING and `logging.raiseExceptions` is off |

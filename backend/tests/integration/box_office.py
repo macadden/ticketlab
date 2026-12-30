@@ -6,18 +6,21 @@ with its own connections, so it also works when the services go through a LossyP
 
 import asyncio
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import insert, select, text
+from sqlalchemy import Row, func, insert, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from app.adapters.fake_payment_gateway import FakePaymentGateway
 from app.adapters.redis_abandonment_counter import abandonment_key
 from app.adapters.redis_stock_counter import RedisStockCounter, stock_key
 from app.domain.events import EventStatus
 from app.domain.ids import new_id
+from app.domain.payments import DecisionStatus, PaymentResult
 from app.domain.reservations import ReservationLine, ReservationStatus
 from app.domain.users import User
 from app.infrastructure.container import Infrastructure, build_infrastructure
@@ -25,7 +28,10 @@ from app.infrastructure.db.engine import create_app_engine
 from app.infrastructure.db.models import (
     EventRow,
     OutboxEventRow,
+    PaymentRow,
+    ReservationItemRow,
     ReservationRow,
+    TicketRow,
     TicketTypeRow,
     UserRow,
 )
@@ -33,13 +39,21 @@ from app.infrastructure.db.unit_of_work import SqlTransactions
 from app.infrastructure.redis_client import create_redis
 from app.infrastructure.settings import Settings
 from app.ports.abandonment import AbandonmentCounter
+from app.ports.payments import PaymentGateway
 from app.ports.stock import StockCounter
 from app.services.guards import AbandonmentGuard
+from app.services.payments import (
+    Checkout,
+    ProcessPayment,
+    ReceivePaymentDecision,
+    StartCheckout,
+)
 from app.services.recovery import (
     ReconcileResult,
     ReconcileStock,
     SweepExpiredReservations,
     SweepResult,
+    SweepUnappliedPayments,
 )
 from app.services.reservations import (
     CancelReservation,
@@ -54,6 +68,7 @@ from tests.fakes.tasks import InMemoryTaskDispatcher
 
 LATER = timedelta(days=30)
 PRICE = 1500
+CARD = "f1" * 32  # a card fingerprint, easy to find in an output
 
 
 def now() -> datetime:
@@ -70,6 +85,17 @@ async def eventually(
             await asyncio.sleep(every_s)
 
 
+@dataclass(frozen=True)
+class Books:
+    """Everything PostgreSQL holds about one reservation, as committed."""
+
+    payments: tuple[tuple[str, str | None], ...]  # status and refund reason, oldest first
+    reservation: str
+    units: tuple[tuple[int, int], ...]  # held and sold of each of its ticket types, in id order
+    tickets: int
+    outbox: tuple[str, ...]
+
+
 class BoxOffice:
     def __init__(self, settings: Settings, infrastructure: Infrastructure) -> None:
         self.infrastructure = infrastructure
@@ -80,6 +106,7 @@ class BoxOffice:
         self.audit = InMemoryAuditTrail()
         self.failures = InMemoryFailureLog()
         self.tasks: Any = InMemoryTaskDispatcher()
+        self.gateway: PaymentGateway = FakePaymentGateway(enabled=True)
         self.clock: Callable[[], datetime] = now
 
     # --- Data ---------------------------------------------------------------------------------
@@ -173,9 +200,33 @@ class BoxOffice:
                 self.clock,
             ).execute(reservation_id)
 
+    async def checkout(self, buyer: User, reservation_id: uuid.UUID) -> Checkout:
+        async with self.infrastructure.resources.sessions() as session:
+            return await StartCheckout(
+                SqlTransactions(session), self.audit, self.gateway, self.clock
+            ).execute(buyer.id, reservation_id)
+
+    async def decide(self, decision: PaymentResult) -> None:
+        async with self.infrastructure.resources.sessions() as session:
+            await ReceivePaymentDecision(
+                SqlTransactions(session), self.audit, self.tasks, self.failures, self.clock
+            ).execute(decision)
+
+    async def process(self, payment_id: uuid.UUID) -> bool:
+        async with self.infrastructure.resources.sessions() as session:
+            return await ProcessPayment(SqlTransactions(session), self.audit, self.clock).execute(
+                payment_id
+            )
+
     async def sweep(self) -> SweepResult:
         async with self.infrastructure.resources.sessions() as session:
             return await SweepExpiredReservations(
+                SqlTransactions(session), self.tasks, self.clock
+            ).execute()
+
+    async def sweep_payments(self) -> SweepResult:
+        async with self.infrastructure.resources.sessions() as session:
+            return await SweepUnappliedPayments(
                 SqlTransactions(session), self.tasks, self.clock
             ).execute()
 
@@ -216,6 +267,63 @@ class BoxOffice:
             )
             return [ReservationStatus(row) for row in rows]
 
+    async def payment(self, payment_id: uuid.UUID) -> Row[Any]:
+        """Every column as committed now."""
+        async with self.engine.connect() as db:
+            table = PaymentRow.__table__
+            return (await db.execute(select(table).where(table.c.id == payment_id))).one()
+
+    async def payments_of(self, reservation_id: uuid.UUID) -> int:
+        async with self.engine.connect() as db:
+            query = select(func.count()).where(PaymentRow.reservation_id == reservation_id)
+            return (await db.scalars(query)).one()
+
+    async def approval(self, payment_id: uuid.UUID, **changes: Any) -> PaymentResult:
+        """What the gateway sends when it approves this payment, with `changes`."""
+        row = await self.payment(payment_id)
+        values = {
+            "provider_ref": row.provider_ref,
+            "status": DecisionStatus.APPROVED,
+            "amount_cents": row.amount_cents,
+            "currency": row.currency,
+            "payment_fingerprint": CARD,
+            **changes,
+        }
+        return PaymentResult(**values)
+
+    async def tickets_of(self, reservation_id: uuid.UUID) -> Sequence[Row[Any]]:
+        async with self.engine.connect() as db:
+            table = TicketRow.__table__
+            query = select(table).where(table.c.reservation_id == reservation_id)
+            return (await db.execute(query.order_by(table.c.ticket_type_id, table.c.id))).all()
+
+    async def books(self, reservation_id: uuid.UUID) -> Books:
+        async with self.engine.connect() as db:
+            payments = await db.execute(
+                select(PaymentRow.status, PaymentRow.refund_reason)
+                .where(PaymentRow.reservation_id == reservation_id)
+                .order_by(PaymentRow.id)
+            )
+            units = await db.execute(
+                select(TicketTypeRow.held, TicketTypeRow.sold)
+                .join(ReservationItemRow, ReservationItemRow.ticket_type_id == TicketTypeRow.id)
+                .where(ReservationItemRow.reservation_id == reservation_id)
+                .order_by(TicketTypeRow.id)
+            )
+            status = select(ReservationRow.status).where(ReservationRow.id == reservation_id)
+            outbox = await db.scalars(
+                select(OutboxEventRow.type)
+                .where(OutboxEventRow.payload["reservation_id"].astext == str(reservation_id))
+                .order_by(OutboxEventRow.id)
+            )
+            return Books(
+                payments=tuple((row.status, row.refund_reason) for row in payments),
+                reservation=(await db.scalars(status)).one(),
+                units=tuple((row.held, row.sold) for row in units),
+                tickets=len(await self.tickets_of(reservation_id)),
+                outbox=tuple(outbox),
+            )
+
     async def expired_events(self, reservation_id: uuid.UUID) -> list[OutboxEventRow]:
         payload_id = OutboxEventRow.payload["reservation_id"].astext
         async with self.infrastructure.resources.sessions() as session:
@@ -245,6 +353,48 @@ class BoxOffice:
                 return await db.scalar(waiting, {"query": query_like}) == count
 
         await eventually(queued)
+
+    async def _blocked_queries(self) -> list[str]:
+        """What each session that waits for a lock is running, the longest wait first."""
+        async with self.engine.connect() as db:
+            rows = await db.scalars(
+                text(
+                    "SELECT query FROM pg_stat_activity"
+                    " WHERE wait_event_type = 'Lock' ORDER BY query_start"
+                )
+            )
+            return list(rows)
+
+    async def wait_until_all_block(self, tasks: Sequence[asyncio.Task[Any]]) -> list[str]:
+        """Their statements, once every one of them waits for a lock.
+
+        Whatever the statement is: the caller checks it after the result, so code without its lock
+        fails on the wrong result. A task that ends instead of waiting fails the test at once.
+        """
+        blocked: list[str] = []
+
+        async def all_wait() -> bool:
+            nonlocal blocked
+            for task in tasks:
+                assert not task.done(), f"it did not wait: {task}"
+            blocked = await self._blocked_queries()
+            return len(blocked) == len(tasks)
+
+        await eventually(all_wait)
+        return blocked
+
+    async def without_waiting[T](self, operation: Coroutine[Any, Any, T]) -> T:
+        """Its result; the test fails at once if it waits for any lock."""
+        task = asyncio.create_task(operation)
+
+        async def done() -> bool:
+            if not task.done() and (blocked := await self._blocked_queries()):
+                task.cancel()
+                raise AssertionError(f"it waits for a lock: {blocked}")
+            return task.done()
+
+        await eventually(done)
+        return await task
 
     async def aclose(self) -> None:
         await self.redis.aclose()

@@ -1,6 +1,8 @@
 """S-12: in the local stack only loopback ports are published, and Redis and AMQP never are."""
 
-from tests.compose import compose_services
+import re
+
+from tests.compose import compose_services, worker_queues
 
 
 def test_s12_every_published_port_binds_to_loopback() -> None:
@@ -27,8 +29,22 @@ def test_s12_redis_and_rabbitmq_require_credentials() -> None:
 
 def test_s11_app_containers_never_receive_the_migrator_password() -> None:
     services = compose_services()
-    for name in ("api", "worker-default", "beat"):
+    for name in ("api", "worker-default", "worker-payments", "beat"):
         assert "TICKETLAB_DB_MIGRATOR_PASSWORD" not in services[name]["environment"], name
+
+
+def test_s11_every_worker_receives_exactly_the_secrets_it_needs() -> None:
+    services = compose_services()
+    needed = {
+        "TICKETLAB_DB_APP_PASSWORD",
+        "TICKETLAB_REDIS_PASSWORD",
+        "TICKETLAB_RABBITMQ_PASSWORD",
+        "TICKETLAB_IDENTITY_PEPPER",
+    }
+    assert set(worker_queues()) == {"worker-default", "worker-payments"}
+    for name in worker_queues():
+        # Every ${VAR} of the service, under whatever name the container sees it.
+        assert set(re.findall(r"\$\{(\w+)", str(services[name]))) == needed, name
 
 
 def test_s14_only_the_api_receives_the_dev_token_key() -> None:

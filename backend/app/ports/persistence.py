@@ -10,12 +10,15 @@ once the outcome of the COMMIT is known, or known to be unknown.
 import uuid
 from collections.abc import Sequence
 from contextlib import AbstractAsyncContextManager
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol
 
 from app.domain.events import Event, TicketType
 from app.domain.outbox import DomainEvent
+from app.domain.payments import Payment, PaymentResult
 from app.domain.reservations import Reservation
+from app.domain.tickets import Ticket
 from app.domain.users import User
 
 
@@ -73,6 +76,13 @@ class EventRepository(Protocol):
         """Take from `held`; same lock order."""
         ...
 
+    async def sell_units(self, ticket_type_id: uuid.UUID, quantity: int) -> None:
+        """Move units from `held` to `sold` in one statement; same lock order.
+
+        The caller's reservation holds them, so fewer held units than that is a bug: RuntimeError.
+        """
+        ...
+
     async def open_ticket_type_ids(self, now: datetime) -> Sequence[uuid.UUID]:
         """Ticket types of the published events that have not started, in id order."""
         ...
@@ -115,6 +125,83 @@ class ReservationRepository(Protocol):
         ...
 
 
+@dataclass(frozen=True, slots=True)
+class DecidedPayment:
+    payment_id: uuid.UUID
+    decision: PaymentResult
+
+
+@dataclass(frozen=True, slots=True)
+class UnappliedDecision:
+    """What process_payment needs before its first lock. Neither value ever changes."""
+
+    event_id: uuid.UUID
+    decision: PaymentResult
+
+
+class PaymentRepository(Protocol):
+    async def pending_of(self, reservation_id: uuid.UUID) -> Payment | None:
+        """The PENDING payment of a reservation, without a lock: it never waits for the payment row.
+
+        There is at most one. It may already have a stored decision that nobody has applied yet.
+        """
+        ...
+
+    async def add(self, payment: Payment) -> None:
+        """The caller holds the reservation row, so no other PENDING payment can appear."""
+        ...
+
+    async def store_decision(
+        self, decision: PaymentResult, *, decided_at: datetime, recover_at: datetime
+    ) -> uuid.UUID | None:
+        """Write the first decision of a PENDING payment, all of it in one statement (ADR 0019).
+
+        The payment's id, or None when there is nothing to write: no such payment, or it already
+        has a decision. Locks the payment row and no other.
+        """
+        ...
+
+    async def by_provider_ref(self, provider_ref: uuid.UUID) -> DecidedPayment | None:
+        """The payment and its stored decision, without a lock; None when there is no payment.
+
+        Only after store_decision found nothing to write: a payment without a decision is a bug.
+        """
+        ...
+
+    async def unapplied(self, payment_id: uuid.UUID) -> UnappliedDecision | None:
+        """Without a lock; None unless the payment is PENDING and has a stored decision."""
+        ...
+
+    async def lock_card(self, event_id: uuid.UUID, payment_fingerprint: str) -> None:
+        """Serialise the payments of one card for one event until the transaction ends (S-22).
+
+        Taken before any row lock; rows committed meanwhile are visible to the next statement.
+        """
+        ...
+
+    async def get_for_update(self, payment_id: uuid.UUID) -> Payment | None: ...
+
+    async def units_of_card(self, event_id: uuid.UUID, payment_fingerprint: str) -> int:
+        """Units of the event's CONFIRMED reservations paid with this card. Under lock_card."""
+        ...
+
+    async def save_outcome(self, payment: Payment) -> None:
+        """Write the status and the refund reason, together."""
+        ...
+
+    async def due_ids(self, now: datetime, *, limit: int) -> Sequence[uuid.UUID]:
+        """PENDING payments with a stored decision and due for recovery, oldest first, no locks."""
+        ...
+
+    async def move_back(self, payment_id: uuid.UUID, *, now: datetime) -> None:
+        """Wait longer before the next recovery, if the payment is still unapplied (ADR 0019)."""
+        ...
+
+
+class TicketRepository(Protocol):
+    async def add_all(self, tickets: Sequence[Ticket]) -> None: ...
+
+
 class Outbox(Protocol):
     async def add(self, event: DomainEvent) -> None: ...
 
@@ -128,6 +215,12 @@ class UnitOfWork(Protocol):
 
     @property
     def reservations(self) -> ReservationRepository: ...
+
+    @property
+    def payments(self) -> PaymentRepository: ...
+
+    @property
+    def tickets(self) -> TicketRepository: ...
 
     @property
     def outbox(self) -> Outbox: ...

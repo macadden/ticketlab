@@ -1,6 +1,7 @@
 """audited_change: which end of a transaction leaves which audit event (14-logging.md; S-16)."""
 
 import asyncio
+import dataclasses
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -31,6 +32,13 @@ EVENT = AuditEvent(
     resource_id=new_id(),
     fields={"subject_hash": "0123456789abcdef"},
 )
+
+FINDING = AuditEvent(
+    event=AuditAction.RESERVATION_REJECTED,
+    operation=Operation.RESERVATION_CREATE,
+    outcome=Outcome.FAILURE,
+)
+LAST = dataclasses.replace(EVENT, resource_id=new_id())
 
 
 class _Transactions:
@@ -94,7 +102,34 @@ async def test_a_failure_before_commit_records_nothing(raised: BaseException) ->
     assert audit.events == []
 
 
-async def test_a_second_event_is_refused_instead_of_replacing_the_first() -> None:
+async def test_a_commit_records_every_declared_event_in_order() -> None:
+    audit = InMemoryAuditTrail()
+    async with audited_change(_Transactions(), audit) as (_, change):
+        change.stores(FINDING, EVENT, LAST)
+        assert audit.events == []
+    assert audit.events == [FINDING, EVENT, LAST]
+
+
+@pytest.mark.parametrize("raised", [CommitOutcomeUnknown(), asyncio.CancelledError()])
+async def test_an_unknown_outcome_keeps_the_findings_and_replaces_the_successes_once(
+    raised: BaseException,
+) -> None:
+    audit = InMemoryAuditTrail()
+    with pytest.raises(type(raised)):
+        async with audited_change(_Transactions(raised), audit) as (_, change):
+            change.stores(FINDING, EVENT, LAST)
+    assert audit.events == [FINDING, EVENT.as_unknown()]
+
+
+async def test_a_change_without_a_success_is_refused() -> None:
+    audit = InMemoryAuditTrail()
+    with pytest.raises(RuntimeError, match="success"):
+        async with audited_change(_Transactions(), audit) as (_, change):
+            change.stores(FINDING)
+    assert audit.events == []
+
+
+async def test_a_second_call_is_refused_instead_of_replacing_the_first() -> None:
     audit = InMemoryAuditTrail()
     with pytest.raises(RuntimeError):
         async with audited_change(_Transactions(), audit) as (_, change):

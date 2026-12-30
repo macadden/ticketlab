@@ -1,4 +1,4 @@
-"""Reservations of the caller (CU-06; F1 in docs/spec/04-flows.md)."""
+"""Reservations of the caller and their checkout (CU-06, CU-07; F1 and F2 in 04-flows.md)."""
 
 import uuid
 from typing import Annotated
@@ -9,6 +9,7 @@ from app.api import deps
 from app.api.deps import ReadingCaller, ReservingCaller, WritingCaller
 from app.api.v1.mappers import reservation_response
 from app.api.v1.responses import CALLER, problems
+from app.api.v1.schemas.payments import CheckoutResponse
 from app.api.v1.schemas.reservations import (
     IdempotencyKey,
     ReservationCreateRequest,
@@ -16,6 +17,7 @@ from app.api.v1.schemas.reservations import (
 )
 from app.domain.errors import IdempotencyKeyRequired
 from app.domain.reservations import ReservationLine
+from app.services.payments import StartCheckout
 from app.services.reservations import (
     CancelReservation,
     GetReservation,
@@ -84,3 +86,25 @@ async def cancel_reservation(
 ) -> None:
     """Release a held reservation. It counts as abandoned; repeating it changes nothing."""
     await service.execute(caller.user, reservation_id)
+
+
+@router.post(
+    "/{reservation_id}/checkout",
+    response_model=CheckoutResponse,
+    status_code=status.HTTP_201_CREATED,
+    responses={
+        **problems(*CALLER, 404, 409, 422),
+        200: {"model": CheckoutResponse, "description": "The pending payment that already exists"},
+    },
+)
+async def start_checkout(
+    caller: WritingCaller,
+    reservation_id: uuid.UUID,
+    service: Annotated[StartCheckout, Depends(deps.start_checkout)],
+    response: Response,
+) -> CheckoutResponse:
+    """Start paying a held reservation. Repeating it returns the same payment."""
+    checkout = await service.execute(caller.user.id, reservation_id)
+    if checkout.replayed:
+        response.status_code = status.HTTP_200_OK
+    return CheckoutResponse(payment_id=checkout.payment_id, redirect_url=checkout.redirect_url)

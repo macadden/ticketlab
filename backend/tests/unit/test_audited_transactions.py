@@ -2,8 +2,8 @@
 
 AST scan of app/services. A use case that opens a plain transaction must be listed here with its
 reason, Outcome.SUCCESS is only written inside change.stores(...), and every block opened with
-audited_change declares an event. Not covered: a branch that writes without declaring its event
-while another branch of the same block does.
+audited_change declares an event, written out where the scan can read it. Not covered: a branch that
+writes without declaring its event while another branch of the same block does.
 """
 
 import ast
@@ -18,14 +18,19 @@ PLAIN_TRANSACTIONS = {
     "organizer_events.GetOrganizerEvent.execute": "read only",
     "organizer_events.ListOrganizerEvents.execute": "read only",
     "recovery.SweepExpiredReservations.execute": "periodic task: only reads PostgreSQL",
+    "recovery.SweepUnappliedPayments.execute": "periodic task: reads the due payments",
+    "recovery.SweepUnappliedPayments._move_back": "writes only when to look again (ADR 0019)",
     "recovery.ReconcileStock.execute": "periodic task: only reads PostgreSQL",
     "recovery.ReconcileStock._reconcile": "periodic task: only reads PostgreSQL",
     "reservations.GetReservation.execute": "read only",
     "reservations.ReserveTickets.execute": "the first lookup; the hold uses audited_change",
     "reservations.ReserveTickets._take": "read only: loads a cold counter",
 }
-# A replay reports the stored reservation: it changes nothing.
-SUCCESS_WITHOUT_A_CHANGE = ["reservations.ReserveTickets._replay"]
+# A replay reports what is already stored, a payment or a reservation: it changes nothing.
+SUCCESS_WITHOUT_A_CHANGE = [
+    "payments.StartCheckout.execute",
+    "reservations.ReserveTickets._replay",
+]
 
 HELPER = "changes"  # app/services/changes.py defines audited_change
 
@@ -98,6 +103,7 @@ def _undeclared_successes(sources: dict[str, str]) -> list[str]:
     return [
         scope
         for name, source in sources.items()
+        if name != HELPER  # it compares outcomes and creates no event
         for scope, node, above in _nodes(ast.parse(source), name)
         if isinstance(node, ast.Attribute)
         and ast.unparse(node) == "Outcome.SUCCESS"
@@ -123,6 +129,18 @@ def _silent_changes(sources: dict[str, str]) -> list[str]:
     ]
 
 
+def _unreadable_declarations(sources: dict[str, str]) -> list[str]:
+    """Scopes that call stores(*events): the checks above could not see what is in the list."""
+    return [
+        scope
+        for name, source in sources.items()
+        for scope, node, _ in _nodes(ast.parse(source), name)
+        if isinstance(node, ast.Call)
+        and _called(node).endswith(".stores")
+        and (node.keywords or any(isinstance(arg, ast.Starred) for arg in node.args))
+    ]
+
+
 def _services() -> dict[str, str]:
     return {path.stem: path.read_text() for path in sorted(SERVICES.glob("*.py"))}
 
@@ -138,6 +156,10 @@ def test_a_success_is_declared_inside_its_transaction() -> None:
 
 def test_every_audited_transaction_declares_an_event() -> None:
     assert _silent_changes(_services()) == []
+
+
+def test_every_declared_event_is_written_out() -> None:
+    assert _unreadable_declarations(_services()) == []
 
 
 _OFFENDER = """
@@ -186,3 +208,12 @@ def test_the_scan_finds_an_audited_write_that_declares_nothing() -> None:
         assert _silent_changes({"new": silent}) == ["new.RenameEvent.execute"]
         declared = silent.replace("\n        change.stores", "\n            change.stores")
         assert _silent_changes({"new": declared}) == []
+
+
+def test_the_scan_finds_events_it_cannot_read() -> None:
+    listed = _OFFENDER.format(
+        opened="self._change()", names="(uow, change)", after="change.stores(*events)"
+    )
+    assert _unreadable_declarations({"new": listed}) == ["new.RenameEvent.execute"]
+    written = listed.replace("*events", "finding, refunded")
+    assert _unreadable_declarations({"new": written}) == []

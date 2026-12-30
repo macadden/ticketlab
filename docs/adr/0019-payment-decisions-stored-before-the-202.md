@@ -29,12 +29,13 @@ outcome, never "not sent".
 | A different decision | 202; **the first one stored wins**, the other is audited as `payment.decision_conflict` (WARNING) |
 | Unknown `provider_ref` | 202 and `payment.unknown` |
 
-**Two Beat sweeps** on `periodic`, every 60 s, find due rows (`recover_at <= now()`): `PENDING` payments with a stored
-decision, and `PENDING_PDF` tickets. Both rows get `recover_at = now() + 60 s` when that work is created. Each run reads
-at most 100 ids, oldest first, ends its transaction, publishes one by one and stops at the first broker failure.
+**Two Beat sweeps** on `periodic`, every 60 s, find due rows (`recover_at <= now`): `PENDING` payments with a stored
+decision, and `PENDING_PDF` tickets. Both rows get `recover_at = now + 60 s` when that work is created. `now` is the
+application's clock, as in every service, not PostgreSQL's `now()`. Each run reads at most 100 ids, oldest first, ends its
+transaction, publishes one by one and stops at the first failure of RabbitMQ or PostgreSQL.
 Only the rows the broker confirmed, and that are still unfinished, move back:
 
-    recover_at = now() + least(60 s * 2^least(recovery_attempts, 6), 1 h)    -- the value before adding 1
+    recover_at = now + least(60 s * 2^least(recovery_attempts, 6), 1 h)    -- the value before adding 1
 
 The exponent is capped, not only the result: `60 s * 2^n` is out of range at n = 38 for a PostgreSQL
 `interval` and at n = 41 for a Python `timedelta` (both checked), reached after about 33 hours of failures. The row
@@ -46,7 +47,8 @@ the same reservations) gave 0 deadlocks in two runs with 263 confirmations; `sol
 matched. With a checkout that also locked the payment row, it gave 116.
 
 **Audit.** The line after COMMIT stays. The row is the durable record: `decided_at` says when the decision
-arrived, `updated_at` when it was applied, and `refund_reason` why it was refunded. `audited_change` accepts several events
+arrived, `updated_at` when it was applied, and `refund_reason` why it was refunded. `updated_at` means that only once the
+payment is final: until then, storing the decision and each move of the sweep change it too. `audited_change` accepts several events
 for one transaction, `change.stores(first, *others)`. After an unknown COMMIT it records one `commit.outcome_unknown`, for the
 first success event, and the failure findings (`payment.mismatch`, `payment.limit_exceeded`) as they are: they describe
 what arrived, not what was stored.

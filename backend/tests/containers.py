@@ -1,4 +1,4 @@
-"""Throwaway Redis and RabbitMQ containers for tests that restart or break them.
+"""Throwaway PostgreSQL, Redis and RabbitMQ containers for tests that restart or break them.
 
 Never the session `stack` of tests/integration/conftest.py, which every other test shares. The host
 port is fixed for the life of the container: a restart would move an ephemeral one, and a client
@@ -22,7 +22,13 @@ from testcontainers.core.wait_strategies import LogMessageWaitStrategy
 from app.infrastructure.broker import broker_url
 from app.infrastructure.settings import Settings
 from tests.factories import make_settings
-from tests.integration.conftest import compose_images, docker_unavailable_reason
+from tests.integration.alembic_cli import run_alembic
+from tests.integration.conftest import (
+    REPO_DIR,
+    _select_one,
+    compose_images,
+    docker_unavailable_reason,
+)
 
 READY_TIMEOUT_S = 90
 
@@ -149,3 +155,50 @@ def rabbitmq_server() -> Iterator[RabbitServer]:
         server = RabbitServer(settings, container)
         server.wait_ready()
         yield server
+
+
+@dataclass(frozen=True)
+class PostgresServer:
+    settings: Settings
+    container: DockerContainer
+
+    async def stop(self) -> None:
+        await asyncio.to_thread(self.container.get_wrapped_container().stop)
+
+    async def start(self) -> None:
+        """Again, with the data it had."""
+        await asyncio.to_thread(self.container.get_wrapped_container().start)
+        await asyncio.to_thread(wait_until, lambda: _select_one(self.settings), "PostgreSQL")
+
+
+@contextmanager
+def postgres_server() -> Iterator[PostgresServer]:
+    """With every migration applied."""
+    image, port = _images()["postgres"], _free_port()
+    app_password, migrator_password = secrets.token_hex(16), secrets.token_hex(16)
+    container = (
+        DockerContainer(image)
+        .with_env("POSTGRES_USER", "postgres")
+        .with_env("POSTGRES_PASSWORD", secrets.token_hex(16))
+        .with_env("POSTGRES_DB", "ticketlab")
+        .with_env("TICKETLAB_DB_APP_PASSWORD", app_password)
+        .with_env("TICKETLAB_DB_MIGRATOR_PASSWORD", migrator_password)
+        .with_volume_mapping(
+            str(REPO_DIR / "infra" / "postgres" / "initdb"), "/docker-entrypoint-initdb.d", "ro"
+        )
+        .with_volume_mapping(str(REPO_DIR / "scripts"), "/ticketlab-scripts", "ro")
+        .with_bind_ports(5432, port)
+        .waiting_for(LogMessageWaitStrategy("init process complete"))
+    )
+    with container:
+        settings = make_settings(
+            "local",
+            db_host="127.0.0.1",
+            db_port=port,
+            db_app_password=app_password,
+            db_migrator_password=migrator_password,
+        )
+        wait_until(lambda: _select_one(settings), "PostgreSQL")
+        migrated = run_alembic(settings, "upgrade", "head")
+        assert migrated.returncode == 0, migrated.stderr[-2000:]
+        yield PostgresServer(settings, container)

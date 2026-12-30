@@ -474,6 +474,25 @@ async def test_two_expiries_at_once_release_once(office: BoxOffice) -> None:
     assert await office.state(ticket) == (0, 10)
 
 
+async def test_two_expiries_that_really_overlap_release_once(office: BoxOffice) -> None:
+    # After a long RabbitMQ alarm a message comes back while its first run is still going.
+    event_id, [ticket] = await office.event(10)
+    reservation = (await office.reserve(await office.buyer(), event_id, {ticket: 2})).reservation
+    office.clock = lambda: reservation.expires_at
+    async with office.engine.connect() as holder:
+        await holder.execute(
+            text("SELECT 1 FROM reservations WHERE id = :id FOR UPDATE"), {"id": reservation.id}
+        )
+        runs = [asyncio.create_task(office.expire(reservation.id)) for _ in range(2)]
+        # Any statement: without its lock an expiry would wait later, at its UPDATE, and then the
+        # assertions below fail, not this line.
+        await office.wait_for_lock_waiters(2, "%reservations%")
+        await holder.rollback()
+    assert sorted(await asyncio.gather(*runs)) == [False, True]
+    assert await office.state(ticket) == (0, 10)
+    assert len(await office.expired_events(reservation.id)) == 1
+
+
 async def test_an_early_expiry_with_the_broker_down_is_retried(office: BoxOffice) -> None:
     event_id, [ticket] = await office.event(10)
     created = await office.reserve(await office.buyer(), event_id, {ticket: 2})

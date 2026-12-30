@@ -39,6 +39,7 @@ from app.services.organizer_events import (
     PublishEvent,
     UpdateEvent,
 )
+from app.services.payments import StartCheckout
 from app.services.reservations import CancelReservation, GetReservation, ReserveTickets
 
 
@@ -224,3 +225,7 @@ def cancel_reservation(
 
 def get_reservation(transactions: TransactionsDep, infra: InfrastructureDep) -> GetReservation:
     return GetReservation(transactions, infra.audit_trail, utc_now)
+
+
+def start_checkout(transactions: TransactionsDep, infra: InfrastructureDep) -> StartCheckout:
+    return StartCheckout(transactions, infra.audit_trail, infra.payment_gateway, utc_now)

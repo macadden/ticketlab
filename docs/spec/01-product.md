@@ -90,7 +90,9 @@ test.
     does not automate (accepted risk in `11-security.md`). A verified DNI is bound to one account and
     never changes.
 15. An approved payment that cannot be applied (reservation no longer `HELD` or expired, amount or
-    currency mismatch, payment-method limit exceeded) is refunded (simulated), never kept.
+    currency mismatch, payment-method limit exceeded) is refunded (simulated), never kept. The first
+    decision stored for a payment wins: a different one that arrives later, such as an approval after
+    a rejection, is reported and changes nothing, so there is nothing to refund.
 16. A published event's `starts_at` and `on_sale_at` cannot change in the MVP (issued QR codes embed
     the start time); title, description, city and venue can.
 

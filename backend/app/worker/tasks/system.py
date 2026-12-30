@@ -1,10 +1,11 @@
 """System tasks."""
 
+from app.infrastructure.celery_config import LOST_PROCESS_DELAY_S
 from app.worker.celery_app import celery_app
 from app.worker.runtime import current_runtime
 
 
-@celery_app.task(name="noop")
+@celery_app.task(name="noop", max_retries=0, default_retry_delay=LOST_PROCESS_DELAY_S)
 def noop() -> None:
     """Verification task for the async execution model (ADR 0011); not a business task.
 

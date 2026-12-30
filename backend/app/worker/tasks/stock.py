@@ -4,7 +4,7 @@ import time
 
 import structlog
 
-from app.infrastructure.celery_config import RECONCILE_STOCK
+from app.infrastructure.celery_config import LOST_PROCESS_DELAY_S, RECONCILE_STOCK
 from app.infrastructure.clock import utc_now
 from app.infrastructure.container import Infrastructure
 from app.infrastructure.db.unit_of_work import SqlTransactions
@@ -24,7 +24,7 @@ async def _reconcile(infrastructure: Infrastructure) -> ReconcileResult:
         return await service.execute()
 
 
-@celery_app.task(name=RECONCILE_STOCK, max_retries=0)
+@celery_app.task(name=RECONCILE_STOCK, max_retries=0, default_retry_delay=LOST_PROCESS_DELAY_S)
 def reconcile_stock() -> None:
     started = time.perf_counter()
     runtime = current_runtime()

@@ -23,8 +23,9 @@ sequenceDiagram
   A-->>F: redirect URL
   F->>G: approve payment
   G->>A: POST /webhooks/payments (timestamp + HMAC)
+  A->>P: store the decision, COMMIT
+  A->>C: process_payment(payment_id)
   A-->>G: 202
-  A->>C: process_payment(provider_ref)
   C->>P: verify amount; CONFIRMED; held -= q, sold += q; tickets; outbox
   C->>C: generate_ticket_pdf → S3
   Note over C: expire_reservation arrives later:<br/>status is not HELD, no-op
@@ -199,11 +200,18 @@ The partial unique index makes the "one active reservation" rule hold under conc
 
 ## F2 · Pay (CU-07)
 
-1. `POST /api/v1/reservations/{id}/checkout`: reservation must be `HELD` (409
-   `reservation_not_held`) and `now < expires_at` (409 `reservation_expired`). Idempotent: if a
-   `PENDING` payment already exists for the reservation, return it again (200); otherwise create
-   `payments` (`PENDING`, `provider_ref = new_id()`, `amount_cents = reservations.total_cents`,
-   `currency = "ARS"`; the partial unique index settles a concurrent double click) and answer 201.
+1. `POST /api/v1/reservations/{id}/checkout`, in one transaction: read the reservation without a lock
+   (404 unless it is the caller's), then lock it `FOR UPDATE` and read it again: it must be `HELD` (409
+   `reservation_not_held`) and `now < expires_at` (409 `reservation_expired`), with the clock read
+   after the wait. Idempotent: if a `PENDING` payment already exists for the reservation, return it
+   again (200), whether or not it already has a stored decision; otherwise create `payments`
+   (`PENDING`, `provider_ref = new_id()`, `amount_cents` = the reservation's total,
+   `currency = "ARS"`) and answer 201. The payment is looked up with a plain `SELECT` before any
+   insert, because checkout must never wait for a payment row (`05-async.md`); the reservation lock
+   settles a concurrent double click, and the partial unique index is only the last barrier. If
+   `fake_gateway_enabled` is false nobody could pay: 503 `service_unavailable` for a new and for an
+   existing payment, and nothing is created. That comes after the 404 and the 409, so the setting
+   changes no other answer.
    Body in both cases: `{"payment_id", "redirect_url": "/fake-gateway/{payment_id}"}`.
 2. The fake gateway router exists only when `fake_gateway_enabled=true`. The page shows the amount and
    four named test cards (`12-bot-defense.md`). Approve / Reject calls
@@ -223,33 +231,50 @@ The partial unique index makes the "one active reservation" rule hold under conc
    `CloudFront-Viewer-Address`); the HMAC is its authentication. It rejects with 401
    `invalid_signature` when the signature does not match any of the active secrets (constant-time
    compare) or the timestamp is more than 300 s away from now, verified over the raw body before
-   parsing. It stores nothing, answers 202 and enqueues
-   `process_payment(provider_ref, status, amount_cents, currency, payment_fingerprint)` on the
-   `payments` queue.
-5. `process_payment` validates the payload into a domain `PaymentResult` (anti-corruption layer) and,
-   in one transaction, takes its locks in the order of `05-async.md` (advisory lock first, then rows):
-   1. Read the payment and its reservation without locks, only to learn `event_id`, which never changes
-      once the reservation exists (`payment_fingerprint` comes in the task arguments). Payment unknown
-      → audit `payment.unknown` and stop.
+   parsing. The body becomes a domain `PaymentResult` (anti-corruption layer), and the decision is
+   **stored before the 202** (ADR 0019): one `UPDATE` writes `raw_payload` (only the five validated
+   fields), `payment_fingerprint`, `decided_at` and `recover_at = now + 60 s`
+   `WHERE provider_ref = :ref AND status = 'PENDING' AND raw_payload IS NULL`. Only after a known
+   COMMIT does it enqueue `process_payment(payment_id)` on the `payments` queue.
+
+   | Case | Answer |
+   | --- | --- |
+   | Stored; enqueued, or the enqueue failed or is unknown | 202, `payment.webhook_accepted`; the failure goes to `FailureLog` and the sweep sends it again |
+   | PostgreSQL fails, or the COMMIT is unknown | 503, nothing enqueued; the provider repeats it |
+   | The same decision again (all five fields equal) | 202, nothing changes |
+   | A different decision | 202, nothing changes: the first one stored wins; `payment.decision_conflict` |
+   | Unknown `provider_ref` | 202, `payment.unknown` |
+5. `process_payment(payment_id)` applies the stored decision in one transaction. It takes its locks in
+   the order of `05-async.md` (advisory lock first, then rows):
+   1. Read without locks the payment's `event_id` and its decision, which never change once stored. No
+      such payment, no stored decision, or a payment that is not `PENDING` → `task.noop`.
    2. `SELECT pg_advisory_xact_lock(hashtextextended(:event_id || ':' || :payment_fingerprint, 0))`.
-   3. Lock the payment row, then the reservation row; the confirming branch then updates the ticket
-      types in `ticket_type_id` order.
-   4. Re-check every state condition under the locks (the read in step 5.1 may be stale) and decide:
-   - payment already `APPROVED`, `REJECTED` or `REFUNDED` → no-op (`task.noop`);
+   3. Lock the payment row; no longer `PENDING` → `task.noop`. Then lock the reservation row, and only
+      then read the clock and the units of the card.
+   4. Decide, first match wins:
    - `status = rejected` → payment `REJECTED` (`payment.rejected`); the reservation stays `HELD` and the
      buyer may check out again until it expires;
-   - `status = approved`: store `payment_fingerprint` and `raw_payload`, then:
-     - `amount_cents` or `currency` differ from the payment → payment `REFUNDED`, outbox
-       `PaymentRefunded`, audit `payment.mismatch` (S-03);
-     - reservation not `HELD` or `now >= expires_at` → payment `REFUNDED`, outbox `PaymentRefunded`;
-     - under the advisory lock taken in step 5.2, if the units of `CONFIRMED` reservations of this event paid with an `APPROVED` payment carrying
-       the same fingerprint, plus this reservation's units, exceed 6 → payment `REFUNDED`, outbox
-       `PaymentRefunded`, audit `payment.limit_exceeded` (S-22); the reservation stays `HELD` until
-       it expires;
-     - otherwise → payment `APPROVED`, reservation `CONFIRMED`, `held -= quantity` and
-       `sold += quantity` per item in `ticket_type_id` order, one `tickets` row per unit
-       (`PENDING_PDF`, `jti = new_id()`), outbox `ReservationConfirmed`; after commit enqueue
-       `generate_ticket_pdf` per ticket.
+   - `status = approved` and one of these → payment `REFUNDED` with its `refund_reason`, in one `UPDATE`,
+     outbox `PaymentRefunded`, audit `payment.refunded`; the reservation is not touched:
+
+     | Condition | `refund_reason` | Audit event before `payment.refunded` |
+     | --- | --- | --- |
+     | The amount differs from the payment's | `amount_mismatch` | `payment.mismatch` (S-03) |
+     | The currency differs | `currency_mismatch` | `payment.mismatch` (S-03) |
+     | The reservation is not `HELD` | `reservation_not_held` | – |
+     | `now >= expires_at` | `reservation_expired` | – |
+     | The units of `CONFIRMED` reservations of this event paid with an `APPROVED` payment of the same card, plus this reservation's, exceed 6 | `limit_exceeded` | `payment.limit_exceeded` (S-22) |
+
+   - otherwise → payment `APPROVED`, reservation `CONFIRMED`, one
+     `UPDATE ticket_types SET held = held - :q, sold = sold + :q WHERE id = :id AND held >= :q` per item
+     in `ticket_type_id` order, one `tickets` row per unit (`PENDING_PDF`, `jti = new_id()`,
+     `recover_at = now + 60 s`), outbox `ReservationConfirmed`; audit `payment.approved` and
+     `reservation.confirmed`. The sweep of tickets without a PDF finds them (Day 4C); from then on the
+     task also enqueues `generate_ticket_pdf` per ticket after the commit.
+
+   An `UPDATE` of `ticket_types` that does not change exactly one row, or an illegal transition of the
+   payment or the reservation, can only be a bug: everything is rolled back and the task ends in
+   `task.failed`, never as a success or a noop.
 6. On confirmation the Redis stock stays decremented (it is now sold).
 
 ## F3 · Issue tickets and notify (CU-08, CU-10)

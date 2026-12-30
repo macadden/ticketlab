@@ -3,7 +3,11 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from app.domain.errors import InvalidReservationTransition, TicketLimitExceeded
+from app.domain.errors import (
+    InvalidReservationTransition,
+    ReservationExpired,
+    TicketLimitExceeded,
+)
 from app.domain.ids import new_id
 from app.domain.reservations import (
     HOLD_DURATION,
@@ -66,6 +70,26 @@ def test_overdue_only_while_held() -> None:
     assert not _reservation().is_overdue(NOW - timedelta(seconds=1))
     assert _reservation().is_overdue(NOW)
     assert not _reservation(ReservationStatus.CONFIRMED).is_overdue(NOW)
+
+
+def test_only_a_running_hold_can_be_paid() -> None:
+    _reservation().ensure_payable(NOW - timedelta(seconds=1))
+    with pytest.raises(ReservationExpired) as expired:
+        _reservation().ensure_payable(NOW)
+    assert expired.value.log_context["action"] == "payment.checkout"
+
+
+@pytest.mark.parametrize("status", list(ACTIONS))
+def test_a_finished_reservation_cannot_be_paid(status: ReservationStatus) -> None:
+    # Past its deadline too: "not held" is the answer whatever the time.
+    reservation = _reservation(status)
+    with pytest.raises(InvalidReservationTransition) as refused:
+        reservation.ensure_payable(NOW)
+    assert refused.value.log_context == {
+        "resource_type": "reservation",
+        "resource_id": str(reservation.id),
+        "action": "payment.checkout",
+    }
 
 
 def test_total_comes_from_the_items() -> None:

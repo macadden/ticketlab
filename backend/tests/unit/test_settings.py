@@ -135,3 +135,10 @@ def test_a_list_that_is_not_json_names_the_field_only(
         load_settings()
     assert caught.value.log_context == {"fields": name, "types": "json_invalid"}
     assert caught.value.__cause__ is None and caught.value.__suppress_context__
+
+
+@pytest.mark.parametrize("runtime", ["local", "aws"])
+def test_the_fake_gateway_is_off_unless_asked_for(runtime: Runtime) -> None:
+    # S-27: a deploy that forgets it takes no payments, instead of taking fake ones by accident.
+    assert make_settings(runtime).fake_gateway_enabled is False
+    assert make_settings(runtime, fake_gateway_enabled=True).fake_gateway_enabled is True

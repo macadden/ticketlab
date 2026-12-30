@@ -27,14 +27,18 @@ child, the container stayed up, and the second option ended in `dead_letter` aft
 out, rejects it without requeue and logs `task.failed`.
 
 - Every task sets `default_retry_delay=4`. This retry uses that value, not the task's exponential backoff, and Celery's
-  default is 180 s (measured), above the 16 s limit of ADR 0016. `test_long_waits.py` has to check it: today it looks
-  only at exception retries.
+  default is 180 s (measured), above the 16 s limit of ADR 0016. `test_long_waits.py` checks it for every
+  task.
 - Beat tasks on `periodic` have `max_retries=0`: one run, one `task.failed`, the message is dropped and the next
-  run replaces it (read in `celery/worker/request.py`, not measured).
+  run replaces it (measured in Day 4A: `periodic` and `dead_letter` both ended empty).
 - Every worker container has a memory limit, locally and in `compose.aws.yml`, so that the kernel kills the child
   and not the instance.
 - The logging of lost processes is fixed in the same change. `task.retry_scheduled` had no `task_name`, `task_id`, `queue`
-  or `correlation_id`, and `task.failed` had no `correlation_id`, because the worker's main process writes them.
+  or `correlation_id`, and `task.failed` had no `correlation_id`, because the worker's main process writes them. A
+  lost Beat task still has none: its message carries no id, and the one its run made died with the process.
+- Two library lines are fixed too. Celery's second ERROR for the same loss is dropped, only when its exception is
+  `WorkerLostError`. billiard's "Process ... exited with" went to stderr as plain text, outside the format and the
+  redaction; it is now a WARNING in the log format, because it is the only line that has the signal.
 
 ## Alternatives considered
 
@@ -49,8 +53,19 @@ out, rejects it without requeue and logs `task.failed`.
 
 - A task that takes the whole container down every time is still redelivered without limit. Accepted risk; the memory
   limits make it unlikely.
-- While RabbitMQ refuses publishes, the retry cannot be sent and Celery requeues the original without counting it (read
-  in the same file, not measured). Counting resumes with the broker.
+- **Open until 4C: a task that raises Python's `MemoryError` is not limited either.** Measured on 2026-12-30 with a
+  real worker, one process, and a task with 3 retries: its first run logs `task.failed` and then the whole worker stops
+  with `Unrecoverable error: MemoryError` (CRITICAL). The message was never acknowledged, so it goes back to the queue
+  uncounted, and it stopped the worker again after both restarts. It never reached `dead_letter`. This is an
+  exception, not a killed process: Celery raises `MemoryError` again in the worker's main process, so neither
+  `task_retry_on_worker_lost` nor a memory limit helps. Very unlikely in the tasks of 4A; plausible when drawing PDFs and
+  images. Day 4C fixes it before its first PDF task (`09-roadmap.md`).
+- If the retry cannot be published, Celery requeues the original without counting it. Read in
+  `celery/worker/request.py` and tested by running that code with no broker listening; not reproduced against RabbitMQ.
+- Under a memory alarm the publish does not fail: it waits, and the retry is counted when the alarm ends (measured,
+  63 s). After an alarm of more than about 3 minutes RabbitMQ also redelivers the original, uncounted, so both can
+  run (`05-async.md`). They are two separate chains, each limited by `max_retries`, so the runs are still bounded once
+  the alarm ends (reasoned, not measured: the measurement ended before the second chain had run).
 - Lost processes and exceptions share one `max_retries`.
 - After `dead_letter`, payments and tickets come back through the sweeps of ADR 0019, and expiries through
   `sweep_expired_reservations`.

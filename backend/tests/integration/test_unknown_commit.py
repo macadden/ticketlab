@@ -28,7 +28,13 @@ from app.domain.ids import new_id
 from app.domain.principal import Principal
 from app.domain.reservations import Reservation, ReservationStatus
 from app.domain.users import User
-from app.infrastructure.db.models import EventRow, ReservationRow, TicketTypeRow, UserRow
+from app.infrastructure.db.models import (
+    EventRow,
+    PaymentRow,
+    ReservationRow,
+    TicketTypeRow,
+    UserRow,
+)
 from app.infrastructure.db.unit_of_work import SqlTransactions
 from app.ports.errors import CommitOutcomeUnknown
 from app.ports.stock import StockCounter, StockReply
@@ -82,6 +88,10 @@ class World:
         buyer = await self.seed.buyer()
         return buyer, (await self.seed.reserve(buyer, event_id, {ticket: 2}, "k")).reservation
 
+    async def payment(self) -> uuid.UUID:
+        buyer, held = await self.hold()
+        return (await self.seed.checkout(buyer, held.id)).payment_id
+
 
 @pytest.fixture
 async def world(migrated_stack: Stack) -> AsyncIterator[World]:
@@ -115,7 +125,7 @@ def _unknown(
     )
 
 
-# --- The nine operations --------------------------------------------------------------------------
+# --- The operations that store a change -----------------------------------------------------------
 
 
 async def _provision(w: World) -> Attempt:
@@ -267,6 +277,58 @@ async def _expire(w: World) -> Attempt:
     )
 
 
+async def _checkout(w: World) -> Attempt:
+    buyer, held = await w.hold()
+
+    async def stored(payment_id: uuid.UUID) -> bool:
+        return await w.column(PaymentRow.id, PaymentRow.id, payment_id) is not None
+
+    return Attempt(
+        lambda: w.office.checkout(buyer, held.id),
+        b"INSERT INTO payments",
+        _unknown(Operation.PAYMENT_CHECKOUT, ResourceType.PAYMENT),
+        stored,
+    )
+
+
+async def _store_decision(w: World) -> Attempt:
+    payment_id = await w.payment()
+    decision = await w.seed.approval(payment_id)
+
+    async def stored(payment_id: uuid.UUID) -> bool:
+        found = await w.column(PaymentRow.raw_payload, PaymentRow.id, payment_id)
+        return bool(found == decision.to_stored())
+
+    return Attempt(
+        lambda: w.office.decide(decision),
+        b"UPDATE payments",
+        replace(
+            _unknown(Operation.PAYMENT_RECEIVE, ResourceType.PAYMENT, payment_id),
+            actor_type=ActorType.GATEWAY,
+        ),
+        stored,
+    )
+
+
+async def _process_payment(w: World) -> Attempt:
+    """Two successes, one line; its findings are in test_process_payment.py."""
+    payment_id = await w.payment()
+    await w.seed.decide(await w.seed.approval(payment_id))
+
+    async def stored(payment_id: uuid.UUID) -> bool:
+        return bool(await w.column(PaymentRow.status, PaymentRow.id, payment_id) == "APPROVED")
+
+    return Attempt(
+        lambda: w.office.process(payment_id),
+        b"INSERT INTO outbox_events",
+        replace(
+            _unknown(Operation.PAYMENT_PROCESS, ResourceType.PAYMENT, payment_id),
+            actor_type=ActorType.GATEWAY,
+        ),
+        stored,
+    )
+
+
 OPERATIONS = [
     _provision,
     _create_event,
@@ -277,6 +339,9 @@ OPERATIONS = [
     _reserve,
     _cancel,
     _expire,
+    _checkout,
+    _store_decision,
+    _process_payment,
 ]
 each_operation = pytest.mark.parametrize("prepare", OPERATIONS, ids=lambda p: p.__name__[1:])
 
@@ -389,6 +454,18 @@ async def test_the_audit_event_comes_first_after_the_commit(world: World) -> Non
     assert steps() == ["reservation.cancelled", "record", "release"]
     held = (await office.reserve(buyer, event.id, {ticket: 1})).reservation
     steps()
+    paid = await office.checkout(buyer, held.id)
+    assert steps() == ["payment.checkout_started"]
+    await office.decide(await office.approval(paid.payment_id))
+    assert steps() == ["payment.webhook_accepted", "process_payment"]
+    other = await office.buyer()
+    bought = (await office.reserve(other, event.id, {ticket: 1})).reservation
+    paid = await office.checkout(other, bought.id)
+    await office.decide(await office.approval(paid.payment_id))
+    steps()
+    await office.process(paid.payment_id)
+    # Nothing is sent and Redis is not touched: its units left when they were reserved.
+    assert steps() == ["payment.approved", "reservation.confirmed"]
     office.clock = lambda: held.expires_at
     await office.expire(held.id)
     assert steps() == ["reservation.expired", "record", "release"]
@@ -500,6 +577,41 @@ async def _expire_too_early(w: World) -> Idle:
     return lambda: w.office.expire(held.id), b"FROM reservations"
 
 
+async def _repeated_checkout(w: World) -> Idle:
+    buyer, held = await w.hold()
+    await w.seed.checkout(buyer, held.id)
+    return lambda: w.office.checkout(buyer, held.id), b"FROM payments"
+
+
+async def _repeated_decision(w: World) -> Idle:
+    decision = await w.seed.approval(await w.payment())
+    await w.seed.decide(decision)
+    return lambda: w.office.decide(decision), b"FROM payments"
+
+
+async def _conflicting_decision(w: World) -> Idle:
+    decision = await w.seed.approval(await w.payment())
+    await w.seed.decide(decision)
+    return lambda: w.office.decide(replace(decision, amount_cents=1)), b"FROM payments"
+
+
+async def _unknown_payment(w: World) -> Idle:
+    decision = replace(await w.seed.approval(await w.payment()), provider_ref=new_id())
+    return lambda: w.office.decide(decision), b"FROM payments"
+
+
+async def _payment_without_a_decision(w: World) -> Idle:
+    payment_id = await w.payment()
+    return lambda: w.office.process(payment_id), b"FROM payments"
+
+
+async def _processed_payment(w: World) -> Idle:
+    payment_id = await w.payment()
+    await w.seed.decide(await w.seed.approval(payment_id))
+    assert await w.seed.process(payment_id)
+    return lambda: w.office.process(payment_id), b"FROM payments"
+
+
 @pytest.mark.parametrize(
     "prepare",
     [
@@ -513,6 +625,12 @@ async def _expire_too_early(w: World) -> Idle:
         _replay_under_the_lock,
         _expire_again,
         _expire_too_early,
+        _repeated_checkout,
+        _repeated_decision,
+        _conflicting_decision,
+        _unknown_payment,
+        _payment_without_a_decision,
+        _processed_payment,
     ],
     ids=lambda p: p.__name__[1:],
 )

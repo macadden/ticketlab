@@ -109,9 +109,9 @@ async def test_beat_alone_publishes_and_leaves_nothing_behind(
         return _depths(broker).get("periodic", 0) > 0
 
     await eventually(published, timeout_s=60, every_s=0.5)
-    await asyncio.sleep(10)  # about 20 more messages, which expire after 1 s each
+    await asyncio.sleep(10)  # 10 more of each task, which expire after 1 s each
     depths = _depths(broker)
-    assert depths["periodic"] <= 4, output(beat)[-2000:]
+    assert depths["periodic"] <= 2 * len(BEAT_SCHEDULE), output(beat)[-2000:]
     assert depths["dead_letter"] == 0
 
     [_, check] = compose_services()["beat"]["healthcheck"]["test"]

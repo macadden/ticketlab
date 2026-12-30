@@ -260,12 +260,14 @@ class GetReservation:
     async def execute(self, buyer_id: uuid.UUID, reservation_id: uuid.UUID) -> ReservationDetails:
         async with self._transactions() as uow:
             reservation = await uow.reservations.get(reservation_id)
-            owned = _owned(reservation, buyer_id, Operation.RESERVATION_READ, self._audit_trail)
+            owned = owned_reservation(
+                reservation, buyer_id, Operation.RESERVATION_READ, self._audit_trail
+            )
             ticket_types = await uow.events.ticket_types(owned.event_id)
         return ReservationDetails(owned, _names(ticket_types), self._clock())
 
 
-def _owned(
+def owned_reservation(
     reservation: Reservation | None,
     buyer_id: uuid.UUID,
     operation: Operation,
@@ -338,7 +340,7 @@ class CancelReservation:
         async with audited_change(self._transactions, self._audit_trail) as (uow, change):
             # Without a lock first, so nobody can hold somebody else's row. The owner never changes.
             found = await uow.reservations.get(reservation_id)
-            _owned(found, buyer.id, Operation.RESERVATION_CANCEL, self._audit_trail)
+            owned_reservation(found, buyer.id, Operation.RESERVATION_CANCEL, self._audit_trail)
             reservation = await uow.reservations.get_for_update(reservation_id)
             if reservation is None:
                 raise NotFound()

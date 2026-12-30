@@ -124,7 +124,8 @@ def _longest_retry_wait_s(task: Any) -> float:
     # All of app/worker, so a retry inside a helper counts too, whatever module it is in.
     delay = float(task.default_retry_delay)
     manual = [wait for source in WORKER_SOURCES for wait in _manual_waits_s(source, delay)]
-    return max(_automatic_wait_s(task), *manual, 0)
+    # `delay` counts even if nothing retries by hand: a lost process waits it (ADR 0020).
+    return max(_automatic_wait_s(task), delay, *manual)
 
 
 def test_no_task_waits_long_between_retries(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -135,7 +136,9 @@ def test_no_task_waits_long_between_retries(monkeypatch: pytest.MonkeyPatch) -> 
     celery_app.loader.import_default_modules()
     ours = [name for name in celery_app.tasks if not name.startswith("celery.")]
     waits = {name: _longest_retry_wait_s(celery_app.tasks[name]) for name in ours}
-    assert waits["expire_reservation"] == 4  # the third retry: the helper reads the real policy
+    # The third retry: the helper reads the real policy.
+    assert _automatic_wait_s(celery_app.tasks["expire_reservation"]) == 4
+    assert {celery_app.tasks[name].default_retry_delay for name in ours} == {4}
     assert {name: wait for name, wait in waits.items() if wait > MAX_COUNTDOWN_S} == {}
 
 
@@ -148,6 +151,7 @@ def test_the_check_sees_celerys_long_defaults() -> None:
         max_retries = 12
 
     assert _automatic_wait_s(Plain) == 180
+    assert _longest_retry_wait_s(Task) == 180  # retries nothing, but its process can die
     assert _automatic_wait_s(Backoff) == 600
 
 

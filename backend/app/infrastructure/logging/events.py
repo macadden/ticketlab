@@ -30,6 +30,7 @@ class LogEvent(StrEnum):
     OUTBOX_BACKLOG_STALE = "outbox.backlog_stale"
     STOCK_DRIFT_CORRECTED = "stock.drift_corrected"
     RESERVATION_SWEEP_ENQUEUED = "reservation.sweep_enqueued"
+    PAYMENT_SWEEP_ENQUEUED = "payment.sweep_enqueued"
 
 
 # Keys of the line schema, allowed on every line.
@@ -83,9 +84,13 @@ EVENT_FIELDS: dict[LogEvent | AuditAction, frozenset[str]] = {
     LogEvent.OUTBOX_PUBLISH_FAILED: frozenset({"attempts"}),
     LogEvent.STOCK_DRIFT_CORRECTED: frozenset({"ticket_type_id", "delta"}),
     LogEvent.RESERVATION_SWEEP_ENQUEUED: frozenset({"count"}),
+    LogEvent.PAYMENT_SWEEP_ENQUEUED: frozenset({"count"}),
     # S-28: the first 12 hex characters of the keyed hash, never the email.
     AuditAction.USER_IDENTITY_CONFLICT: frozenset({"identity_hash"}),
     AuditAction.RESERVATION_CREATED: frozenset({"quantity", "total_cents"}),
+    AuditAction.PAYMENT_CHECKOUT_STARTED: frozenset({"replayed"}),
+    # The only clue to a payment we do not have; logged once it has parsed as a UUID.
+    AuditAction.PAYMENT_UNKNOWN: frozenset({"provider_ref"}),
     AuditAction.RATE_LIMIT_EXCEEDED: frozenset({"bucket"}),
     AuditAction.WEBHOOK_SIGNATURE_INVALID: frozenset({"webhook"}),
     AuditAction.INPUT_VALIDATION_FAILED: frozenset({"fields"}),

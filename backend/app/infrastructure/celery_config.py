@@ -16,7 +16,8 @@ from app.infrastructure.broker import broker_url, result_backend_url
 from app.infrastructure.settings import Settings
 
 DEFAULT_QUEUE = "default"
-QUEUE_NAMES = (DEFAULT_QUEUE, "payments", "tickets")
+PAYMENTS_QUEUE = "payments"
+QUEUE_NAMES = (DEFAULT_QUEUE, PAYMENTS_QUEUE, "tickets")
 # Messages from Beat that the next run replaces. They expire, and here an expired or failed one is
 # dropped: on `default` it would pile up in dead_letter among the real failures (ADR 0018).
 PERIODIC_QUEUE = "periodic"
@@ -26,12 +27,16 @@ DEAD_LETTER_QUEUE = "dead_letter"
 EXPIRE_RESERVATION = "expire_reservation"
 SWEEP_EXPIRED_RESERVATIONS = "sweep_expired_reservations"
 RECONCILE_STOCK = "reconcile_stock"
+PROCESS_PAYMENT = "process_payment"
+SWEEP_UNAPPLIED_PAYMENTS = "sweep_unapplied_payments"
 # One entry per row of the Tasks table in 05-async.md that is implemented or already dispatched.
 TASK_ROUTES = {
     "noop": {"queue": DEFAULT_QUEUE},
     EXPIRE_RESERVATION: {"queue": DEFAULT_QUEUE},
     SWEEP_EXPIRED_RESERVATIONS: {"queue": PERIODIC_QUEUE},
     RECONCILE_STOCK: {"queue": PERIODIC_QUEUE},
+    PROCESS_PAYMENT: {"queue": PAYMENTS_QUEUE},
+    SWEEP_UNAPPLIED_PAYMENTS: {"queue": PERIODIC_QUEUE},
 }
 
 
@@ -43,12 +48,16 @@ def _every(period: timedelta, task: str) -> dict[str, Any]:
 BEAT_SCHEDULE = {
     SWEEP_EXPIRED_RESERVATIONS: _every(timedelta(seconds=60), SWEEP_EXPIRED_RESERVATIONS),
     RECONCILE_STOCK: _every(timedelta(minutes=5), RECONCILE_STOCK),
+    SWEEP_UNAPPLIED_PAYMENTS: _every(timedelta(seconds=60), SWEEP_UNAPPLIED_PAYMENTS),
 }
 
 # The longest countdown, ETA or retry wait on a work queue. The worker keeps such a message
 # unacknowledged until it is due, and RabbitMQ 4 no longer lets Celery raise the prefetch for it, so
 # each one takes a process out of service. Longer waits use a wait queue (ADR 0016).
 MAX_COUNTDOWN_S = 16
+# `default_retry_delay` of every task: the wait before Celery sends again a task whose process died.
+# It ignores the task's backoff, and Celery's own default is 180 s (ADR 0020).
+LOST_PROCESS_DELAY_S = 4
 
 # No worker consumes these: a message waits its queue's TTL and then goes to `default`. One TTL per
 # queue, because RabbitMQ only expires messages at the head.
@@ -140,6 +149,9 @@ def worker_config(settings: Settings) -> dict[str, Any]:
         "result_serializer": "json",
         "task_acks_late": True,
         "task_reject_on_worker_lost": True,
+        # Counts a lost process against max_retries. Without it the message is requeued without
+        # limit (ADR 0020).
+        "task_retry_on_worker_lost": True,
         "task_acks_on_failure_or_timeout": False,
         "worker_prefetch_multiplier": 1,
         "worker_hijack_root_logger": False,

@@ -25,6 +25,8 @@ from app.infrastructure.celery_config import (
     DEFAULT_QUEUE,
     EXPIRE_RESERVATION,
     EXPIRY_TICK,
+    PAYMENTS_QUEUE,
+    PROCESS_PAYMENT,
     PRODUCER_TIMEOUT_S,
     task_queues,
     wait_queues,
@@ -36,7 +38,8 @@ from app.ports.errors import DependencyUnavailable
 PUBLISH_TIMEOUT_S = 5.0
 CLOSE_TIMEOUT_S = 2.0
 
-[_DEFAULT] = [queue for queue in task_queues() if queue.name == DEFAULT_QUEUE]
+_QUEUES = {queue.name: queue for queue in task_queues()}
+_DEFAULT, _PAYMENTS = _QUEUES[DEFAULT_QUEUE], _QUEUES[PAYMENTS_QUEUE]
 
 _BROKER_ERRORS = (
     kombu.exceptions.KombuError,
@@ -78,6 +81,9 @@ class CeleryTaskDispatcher:
 
     async def expire_reservation(self, reservation_id: uuid.UUID, *, delay: timedelta) -> None:
         await self._publish(EXPIRE_RESERVATION, str(reservation_id), queue=_expiry_queue(delay))
+
+    async def process_payment(self, payment_id: uuid.UUID) -> None:
+        await self._publish(PROCESS_PAYMENT, str(payment_id), queue=_PAYMENTS)
 
     async def _publish(self, name: str, *args: str, queue: Queue) -> None:
         send = partial(

@@ -37,10 +37,10 @@ Spec: `docs/spec/02-architecture.md`, `03-domain.md`, `04-flows.md`, `05-async.m
 - `app/api/v1/` routers → `app/services/` use cases → `app/domain/` entities and rules.
 - `app/ports/` defines `typing.Protocol` interfaces; `app/adapters/local/` and `app/adapters/aws/` implement them; `app/infrastructure/` holds ORM models, Alembic, the Redis client and settings.
 - Routers stay thin: parse input, call one service, map the result to a response schema. No business logic and no SQL in routers.
-- Domain entities are plain dataclasses whose methods enforce rules (`Reservation.confirm()`, `Reservation.expire()`) through a transitions table. They raise domain exceptions that declare `code` and `http_status`; `app/api/errors.py` has one generic handler (no `if/elif`).
+- Domain entities are plain dataclasses whose methods enforce rules (`Reservation.confirm()`, `Reservation.expire()`) through a transitions table. They raise domain exceptions that declare `code` and `http_status`; `app/api/errors.py` has one generic handler (no `if/elif`). An illegal `Payment` transition can only be a bug, so it raises `RuntimeError` (`15-errors.md`).
 - Repositories map ORM rows to entities explicitly; the domain never imports SQLAlchemy.
 - Composition root: `app/infrastructure/container.py` (shared base and `build_infrastructure`) with `LocalInfrastructure` in `local_infrastructure.py` and `AwsInfrastructure` in `aws_infrastructure.py` (Abstract Factory); each family module is imported only for its runtime, so an `aws` process never loads `app.adapters.local`. Resources are created in the FastAPI `lifespan` and injected with `Depends`; no module-level singletons.
-- A transaction that writes goes through `audited_change` (`app/services/changes.py`), with its success event declared by `change.stores(...)` next to the write. A use case that opens a plain transaction is listed with its reason in `tests/unit/test_audited_transactions.py`.
+- A transaction that writes goes through `audited_change` (`app/services/changes.py`), with its events declared next to the write by one `change.stores(first, *others)`: at least one success, written out and never as `*list`. A use case that opens a plain transaction is listed with its reason in `tests/unit/test_audited_transactions.py`.
 - Ports are per consumer (`EventReader`, `EventSearch`, `NotificationReader`, `DoorAccessRegistry`); do not merge read and write sides that live in different processes.
 
 ## FastAPI conventions
@@ -50,7 +50,7 @@ Spec: `docs/spec/02-architecture.md`, `03-domain.md`, `04-flows.md`, `05-async.m
 - Errors follow `docs/spec/15-errors.md` (specific `TicketLabError` subclasses, problem details, fail closed) and logging follows `14-logging.md`; both are summarised in `.claude/rules/logging-and-errors.md`. Never ad-hoc error dicts or `HTTPException` with free text.
 - Request bodies over 64 KB answer 413 `payload_too_large`; bodies other than `application/json` answer 415.
 - `POST /api/v1/reservations` requires the `Idempotency-Key` header; a missing key is a 400.
-- Webhooks verify timestamp (±300 s) and HMAC over `timestamp.raw_body` against the active secrets before parsing the body, then answer 202. `process_payment` checks amount and currency (S-03).
+- Webhooks verify timestamp (±300 s) and HMAC over `timestamp.raw_body` against the active secrets before parsing the body, then store the decision, commit, enqueue `process_payment(payment_id)` and answer 202 (ADR 0019). `process_payment` checks amount and currency (S-03).
 - `RequestContextMiddleware` (pure ASGI, outermost) sets the request id and writes the access log. Order on every route: request id → `X-Origin-Verify` (aws) → client address → `Host` → body guard (middlewares) → IP bucket → authentication → identity bucket → role (`require_caller(policy, role)`) → ownership (service). Reservation routes add `AbandonmentGuard` in the MVP; iteration 2 adds, for queued events only, `IdentityLevelGuard → IdentityCutoffGuard → AdmissionGuard → AbandonmentGuard → RiskGuard (→ HumanChallenge)` on queue and reservation routes (`12-bot-defense.md`).
 - Rate limits use the GCRA Lua script with independent buckets per identity and per IP; never a combined key. Buckets are named by policy, one `RateLimitPolicy` member per row of the `06-api.md` table, never by route.
 - Limits and Redis keys use `identity_hash`, not `user_id`.
@@ -72,9 +72,9 @@ Spec: `docs/spec/02-architecture.md`, `03-domain.md`, `04-flows.md`, `05-async.m
 
 - Services enqueue only through the `TaskDispatcher` port, after commit. Queues, routes and settings live in `app/infrastructure/celery_config.py` (ADR 0015).
 - Tasks live in `app/worker/tasks/`, take IDs (never ORM objects or personal data), run one service through the process's `asyncio.Runner` and contain no business logic (Command). They are routed by name to `default`, `payments`, `tickets` or, for Beat tasks that the next run replaces, `periodic` (with `expires`, no retries, no dead-lettering; ADR 0018), as listed in `05-async.md`. A new route needs a worker with its queue in `-Q` in the same change. Run exactly one Beat process.
-- Global config: `task_acks_late=True`, `task_reject_on_worker_lost=True`, `task_acks_on_failure_or_timeout=False` (final failures reach `dead_letter`), `worker_prefetch_multiplier=1`, `worker_hijack_root_logger=False`, `task_ignore_result=True`, JSON serializer only.
-- Retries: `autoretry_for` only on transient errors, exponential backoff with `retry_backoff_max=MAX_COUNTDOWN_S` (16 s, the longest wait allowed on a work queue; ADR 0016), max retries as specified; exhausted tasks end in the dead-letter queue (dropped on `periodic`).
-- Idempotency: check state first, then act; record work that is not naturally idempotent in `processed_tasks`.
+- Global config: `task_acks_late=True`, `task_reject_on_worker_lost=True`, `task_retry_on_worker_lost=True` (ADR 0020), `task_acks_on_failure_or_timeout=False` (final failures reach `dead_letter`), `worker_prefetch_multiplier=1`, `worker_hijack_root_logger=False`, `task_ignore_result=True`, JSON serializer only.
+- Retries: `autoretry_for` only on transient errors, exponential backoff with `retry_backoff_max=MAX_COUNTDOWN_S` (16 s, the longest wait allowed on a work queue; ADR 0016), max retries as specified. Every task, Beat ones included, sets `max_retries` and `default_retry_delay=LOST_PROCESS_DELAY_S`, the wait after its process dies. Exhausted tasks end in the dead-letter queue (dropped on `periodic`).
+- Idempotency: check state first, then act, under a lock or a condition that also holds when two runs overlap (a long RabbitMQ alarm redelivers a message whose first run is still going); record work that is not naturally idempotent in `processed_tasks`.
 
 ## Testing
 

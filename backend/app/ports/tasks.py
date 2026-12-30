@@ -20,3 +20,7 @@ class TaskDispatcher(Protocol):
         With a healthy broker the last run comes at most about 31 s after `delay` (ADR 0016).
         """
         ...
+
+    async def process_payment(self, payment_id: uuid.UUID) -> None:
+        """Apply the stored decision of a payment. The message carries only its id (ADR 0019)."""
+        ...

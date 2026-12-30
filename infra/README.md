@@ -22,14 +22,14 @@ console step is written here in order, together with its teardown (`.claude/rule
    (`openssl rand -hex 24`; `openssl rand -hex 32` for `TICKETLAB_IDENTITY_PEPPER` and
    `TICKETLAB_JWT_DEV_SECRET`, which need at least 32 characters). `infra/.env` is git-ignored; never commit it.
 2. `make up` builds the backend image and starts `postgres`, `redis`, `rabbitmq`, `api`,
-   `worker-default` and `beat`, waiting until every healthcheck passes. On the first start of an empty
+   `worker-default`, `worker-payments` and `beat`, waiting until every healthcheck passes. On the first start of an empty
    PostgreSQL volume, `scripts/bootstrap_db_roles.sql` creates `ticketlab_migrator` and
    `ticketlab_app` (S-11).
 3. `curl http://localhost:8000/api/v1/health/ready` answers `{"status":"ready"}`.
 4. `make down` stops the stack and keeps the volumes.
 
 Migrations run from the host as `ticketlab_migrator`; only that command gets the DDL password
-(the `api`, `worker-default` and `beat` containers never receive it, S-11):
+(the `api`, worker and `beat` containers never receive it, S-11):
 
 ```sh
 cd backend
@@ -39,7 +39,7 @@ TICKETLAB_RUNTIME=local TICKETLAB_DB_HOST=127.0.0.1 TICKETLAB_DB_PORT=<host port
   TICKETLAB_IDENTITY_PEPPER=... uv run alembic upgrade head
 ```
 
-Celery workers on a Mac run through compose (`worker-default`), never directly on macOS: billiard
+Celery workers on a Mac run through compose (`worker-default`, `worker-payments`), never directly on macOS: billiard
 starts prefork children with `spawn` there and every task fails. `FORKED_BY_MULTIPROCESSING=1` was
 tested and does not fix it, and no other workaround is confirmed. Compose workers run Linux and fork
 (R-05 note in `docs/spec/13-runtime.md`). Running the API or Alembic on the host is fine.
@@ -59,7 +59,7 @@ messages.
 Reservation timers wait in `expiry_wait` and `expiry_tick` and move to `default` when their time is up
 (ADR 0016). While `default` does not exist, RabbitMQ drops the ones that expire, and deleting a wait
 queue drops all of its timers. `sweep_expired_reservations` finds those holds once the stack is up again,
-so they only end later.
+so they only end later. `sweep_unapplied_payments` does the same for the messages of `payments`.
 
 Needed once after Day 3A, because the old `default` queue has no dead-letter exchange. Run each step
 from the repository root, in the same zsh or bash, and go on only when it succeeds. Every step can be
@@ -69,7 +69,7 @@ repeated.
 
    ```sh
    C=(docker compose -f infra/compose.local.yml)
-   "${C[@]}" stop api worker-default beat && "${C[@]}" up --detach --wait rabbitmq
+   "${C[@]}" stop api worker-default worker-payments beat && "${C[@]}" up --detach --wait rabbitmq
    ```
 
 2. Look at the queues:

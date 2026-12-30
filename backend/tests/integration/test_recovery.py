@@ -77,6 +77,15 @@ async def test_the_sweep_leaves_a_hold_whose_timer_may_still_come(
     assert office.tasks.dispatched == []
 
 
+async def test_two_sweeps_at_once_only_repeat_messages(office: BoxOffice) -> None:
+    [id_] = await _overdue(office, 1)
+    # Neither changes a row, so the second one reads the same hold.
+    sweeps = await asyncio.gather(office.sweep(), office.sweep())
+    assert [result.enqueued for result in sweeps] == [1, 1]
+    assert [await office.expire(id_), await office.expire(id_)] == [True, False]
+    assert len(office.tasks.dispatched) == 2  # the second expiry does not send itself again
+
+
 class _BrokerFailsAt(InMemoryTaskDispatcher):
     def __init__(self, failing: int) -> None:
         super().__init__()
@@ -155,6 +164,24 @@ async def test_a_run_that_finds_the_lock_taken_does_nothing(office: BoxOffice) -
     await office.stock.unlock_reconcile(token)
     assert len((await reconcile()).corrections) == 1
     assert await office.redis.exists("lock:reconcile") == 0
+
+
+@pytest.mark.parametrize(("units", "expected"), [(12, -2), (6, 4)], ids=["too many", "too few"])
+async def test_two_runs_past_an_expired_lock_correct_once(
+    office: BoxOffice, units: int, expected: int
+) -> None:
+    # The lock lasts 60 s and a message can come back later than that, with its first run still
+    # going. Both runs have read everything before either one writes.
+    _, ticket, _ = await _event(office, 10)
+    await office.redis.set(f"stock:{ticket}", units)
+    stock = RedisStockCounter(office.infrastructure.resources.redis, drift_min_age=MIN_AGE)
+    markers = [await stock.marker(ticket) for _ in range(2)]
+    if units < 10:  # an earlier run saw the shortage too
+        assert await stock.correct(ticket, available=10, marker=markers[0]) == 0
+        await asyncio.sleep(0.05)
+    deltas = await asyncio.gather(*(stock.correct(ticket, available=10, marker=m) for m in markers))
+    assert sorted(deltas) == sorted([0, expected])
+    assert await office.state(ticket) == (0, 10)
 
 
 @pytest.mark.parametrize("load", ["mixed", "cancellations"])

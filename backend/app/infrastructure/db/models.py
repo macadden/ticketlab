@@ -29,7 +29,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.domain.events import EventStatus
 from app.domain.ids import new_id
-from app.domain.payments import CURRENCY, PaymentStatus
+from app.domain.payments import CURRENCY, PaymentStatus, RefundReason
 from app.domain.reservations import ReservationStatus
 from app.domain.tickets import TicketStatus
 from app.infrastructure.db.base import Base
@@ -168,6 +168,20 @@ class PaymentRow(Base):
     __table_args__ = (
         CheckConstraint(_one_of("status", PaymentStatus), name="status"),
         CheckConstraint(f"currency = '{CURRENCY}'", name="currency"),
+        CheckConstraint(_one_of("refund_reason", RefundReason), name="refund_reason"),
+        CheckConstraint(
+            "(status = 'REFUNDED') = (refund_reason IS NOT NULL)", name="refunded_has_reason"
+        ),
+        CheckConstraint(
+            "num_nulls(raw_payload, decided_at, payment_fingerprint) IN (0, 3)",
+            name="decision_is_complete",
+        ),
+        CheckConstraint("status = 'PENDING' OR raw_payload IS NOT NULL", name="final_has_decision"),
+        # Without the date the sweep would never find a paid order (ADR 0019).
+        CheckConstraint(
+            "status <> 'PENDING' OR raw_payload IS NULL OR recover_at IS NOT NULL",
+            name="unapplied_has_recover_at",
+        ),
         UniqueConstraint("provider_ref", name="uq_payments_provider_ref"),
         # Checkout is idempotent: one PENDING payment per reservation (F2).
         Index(
@@ -177,6 +191,12 @@ class PaymentRow(Base):
             postgresql_where=text("status = 'PENDING'"),
         ),
         Index("ix_payments_payment_fingerprint", "payment_fingerprint"),
+        # The payment sweep reads only what is still unfinished (ADR 0019).
+        Index(
+            "ix_payments_recover_at",
+            "recover_at",
+            postgresql_where=text("status = 'PENDING'"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=new_id)
@@ -188,6 +208,11 @@ class PaymentRow(Base):
     payment_fingerprint: Mapped[str | None] = mapped_column(String(64))
     # Never returned by the API and never logged (S-09, S-26).
     raw_payload: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
+    # Written with raw_payload: when the decision arrived. updated_at says when it was applied.
+    decided_at: Mapped[datetime | None] = mapped_column(_TIMESTAMPTZ)
+    refund_reason: Mapped[str | None] = mapped_column(String(32))
+    recover_at: Mapped[datetime | None] = mapped_column(_TIMESTAMPTZ)
+    recovery_attempts: Mapped[int] = mapped_column(server_default=text("0"))
     created_at: Mapped[datetime] = mapped_column(_TIMESTAMPTZ, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         _TIMESTAMPTZ, server_default=func.now(), onupdate=func.now()
@@ -198,8 +223,17 @@ class TicketRow(Base):
     __tablename__ = "tickets"
     __table_args__ = (
         CheckConstraint(_one_of("status", TicketStatus), name="status"),
+        CheckConstraint(
+            "status <> 'PENDING_PDF' OR recover_at IS NOT NULL", name="pending_has_recover_at"
+        ),
         UniqueConstraint("jti", name="uq_tickets_jti"),
         Index("ix_tickets_holder_id", "holder_id"),
+        # The ticket sweep reads only what is still unfinished (ADR 0019).
+        Index(
+            "ix_tickets_recover_at",
+            "recover_at",
+            postgresql_where=text("status = 'PENDING_PDF'"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=new_id)
@@ -211,6 +245,8 @@ class TicketRow(Base):
     pdf_key: Mapped[str | None] = mapped_column(Text)
     status: Mapped[str] = mapped_column(_STATUS)
     issued_at: Mapped[datetime | None] = mapped_column(_TIMESTAMPTZ)
+    recover_at: Mapped[datetime | None] = mapped_column(_TIMESTAMPTZ)
+    recovery_attempts: Mapped[int] = mapped_column(server_default=text("0"))
 
 
 class EventStaffRow(Base):

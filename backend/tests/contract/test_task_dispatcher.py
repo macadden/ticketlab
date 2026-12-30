@@ -11,7 +11,7 @@ from amqp.exceptions import NotFound
 
 from app.adapters.celery_task_dispatcher import CeleryTaskDispatcher
 from app.domain.ids import new_id
-from app.infrastructure.celery_config import create_producer_app, wait_queues
+from app.infrastructure.celery_config import TASK_ROUTES, create_producer_app, wait_queues
 from app.ports.errors import DependencyUnavailable
 from app.ports.tasks import TaskDispatcher
 from tests.containers import RabbitServer, rabbitmq_server
@@ -40,10 +40,12 @@ def _read_queues(broker: RabbitServer) -> list[Message]:
     found: list[Message] = []
     with broker.connection() as connection:
         channel = connection.channel()
-        for name, ttl_ms in {"default": 0, **waits}.items():
+        for name, ttl_ms in {"default": 0, "payments": 0, **waits}.items():
             with contextlib.suppress(NotFound):
                 while (message := connection.channel().basic_get(name, no_ack=True)) is not None:
                     assert message.headers["eta"] is None  # the worker would hold it (ADR 0016)
+                    if name not in waits:
+                        assert TASK_ROUTES[message.headers["task"]]["queue"] == name
                     args = channel.message_to_python(message).payload[0]
                     delay = timedelta(milliseconds=ttl_ms)
                     found.append((message.headers["task"], args, delay))
@@ -78,7 +80,18 @@ async def test_expire_reservation_is_enqueued_once_with_its_delay(case: Case, se
     assert abs(delay - timedelta(seconds=max(0, seconds))) < timedelta(seconds=10)
 
 
-async def test_an_unreachable_broker_raises_dependency_unavailable(case: Case) -> None:
+async def test_process_payment_is_enqueued_at_once_with_only_the_id(case: Case) -> None:
+    # The decision stays in PostgreSQL: a message must never carry the card fingerprint (S-26).
+    payment_id = new_id()
+    await case.working.process_payment(payment_id)
+    assert case.messages() == [("process_payment", [str(payment_id)], timedelta(0))]
+
+
+@pytest.mark.parametrize("task", ["expire_reservation", "process_payment"])
+async def test_an_unreachable_broker_raises_dependency_unavailable(case: Case, task: str) -> None:
     with pytest.raises(DependencyUnavailable) as caught:
-        await case.broken.expire_reservation(new_id(), delay=timedelta(0))
+        if task == "process_payment":
+            await case.broken.process_payment(new_id())
+        else:
+            await case.broken.expire_reservation(new_id(), delay=timedelta(0))
     assert caught.value.log_context == {"dependency": "rabbitmq"}

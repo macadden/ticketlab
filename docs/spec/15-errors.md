@@ -47,8 +47,9 @@ own stable `code`; nothing internal ever reaches the client. The wire format sum
    types never reach services or routers. Repositories map named constraints to domain errors
    (`uq_reservations_buyer_event_held` → `ReservationAlreadyActive`,
    `uq_reservations_buyer_idempotency_key` → `IdempotencyKeyReused`, `uq_users_issuer_identity` and the
-   `users.email` unique → `IdentityConflict`, `uq_payments_reservation_pending` → return the existing
-   payment; from iteration 2, `uq_reservations_admission_jti` → `AdmissionRequired` (a replayed
+   `users.email` unique → `IdentityConflict`, `uq_payments_reservation_pending` is
+   not mapped: checkout looks for the existing payment under the reservation lock, so a violation is
+   a bug; from iteration 2, `uq_reservations_admission_jti` → `AdmissionRequired` (a replayed
    admission token), `uq_identity_verifications_user_pending` → `IdentityVerificationPending`
    and, inside `process_identity_result`, `uq_users_dni_hash` → verification `REJECTED` with reason
    `dni_already_bound`); an unmapped integrity error is a bug and becomes `internal_error`.
@@ -124,7 +125,9 @@ the same 503; `exc_type` in the log tells them apart. When the transaction had s
 request is cancelled during COMMIT.
 
 `InvalidReservationTransition` (raised by `Reservation`) is a `Conflict` with code
-`reservation_not_held`. Any other exception is `internal_error`.
+`reservation_not_held`. An illegal `Payment` transition is a bug, not an outcome, and no client can
+cause it: it raises `RuntimeError`, so the transaction rolls back and the task fails instead of ending
+as if nothing had happened. Any other exception is `internal_error`.
 
 ## Catalogue
 
@@ -162,7 +165,7 @@ in the frontend.
 | `rate_limited` | 429 | RateLimited | Too many requests | GCRA bucket full (S-05) | Wait `retry_after_s` |
 | `reservation_cooldown` | 429 | RateLimited | Reservations paused for this event | Abandonment penalty active (S-23) | Show remaining time |
 | `internal_error` | 500 | — | Internal error | Anything unexpected | Generic message with `request_id` |
-| `service_unavailable` | 503 | DependencyUnavailable | Service temporarily unavailable | A dependency needed by this endpoint is down | Retry after `retry_after_s` |
+| `service_unavailable` | 503 | DependencyUnavailable | Service temporarily unavailable | A dependency needed by this endpoint is down, or the payment gateway is switched off (checkout, F2 step 1) | Retry after `retry_after_s` |
 | `admission_required` (iteration 2) | 403 | Forbidden | Admission required | Queued event without a valid, unused admission token: missing, foreign, expired, superseded by a rejoin, or already carried by a reservation (including a concurrent replay caught by `uq_reservations_admission_jti`) | Join the queue, or follow the `/queue/me` status |
 | `human_verification_required` (iteration 2) | 403 | Forbidden | Human verification required | Risk score needs a fresh Turnstile token | Show Turnstile |
 | `identity_verification_required` (iteration 2) | 403 | Forbidden | Identity verification required | Queued event (join or reservation) and the caller has no verified DNI (S-29) | Go to `/me/identity` |
@@ -238,7 +241,8 @@ X-Request-ID: 019a4b7e-6c1d-7f3a-9b2e-5d8c4a1f0e77
 
 A service may absorb a `DependencyUnavailable` only when its use case has already committed and
 `04-flows.md` says the work is recovered later (publish and the `stock:*` keys, F5; the enqueue
-after a reservation and the Redis release after an expiry, F1). The one exception is releasing Redis
+after a reservation and the Redis release after an expiry, F1; the enqueue after a payment decision
+is stored, F2 step 4). The one exception is releasing Redis
 units after a refused reservation: if that release fails, the refusal is still the answer. The service
 then calls `FailureLog.handled(error)`, which writes the line of the table above exactly once, and answers
 as if it had not happened. `FailureLog` takes only an `InfrastructureError`: it is never a general logger, and an error
@@ -260,8 +264,9 @@ Ownership failures answer 404, but the service still knows the object exists, so
 
 | Raised in the task | Result | Logged as |
 | --- | --- | --- |
-| `DomainError`, `AccessError` | Business outcome recorded; task ends normally, no retry | The audit event (`payment.mismatch`, `payment.unknown`, ...) |
+| `DomainError`, `AccessError` | Business outcome recorded; task ends normally, no retry | The audit event (`payment.mismatch`, ...). `payment.unknown` and `payment.decision_conflict` are recorded by the service that stores the decision, never raised: the provider still gets its 202. In `process_payment` an `InvalidReservationTransition` is a bug, not an outcome: the last row applies |
 | `retryable=True` (`DependencyUnavailable`, `TransactionAborted`) and the transient driver errors listed per task | `autoretry_for`, `retry_backoff=True`, `retry_backoff_max=MAX_COUNTDOWN_S`, `retry_jitter=True`, `max_retries` from `05-async.md` | `task.retry_scheduled` at WARNING; its `outcome=failure` is about the attempt of the task. After an unknown COMMIT the audit event is `commit.outcome_unknown`, and if the change was stored the retry ends as `task.noop` with the same `correlation_id` |
+| Nothing: its process died (memory limit, crash) | Sent again after `LOST_PROCESS_DELAY_S`, counted against the same `max_retries`; then as the next row (ADR 0020) | `task.retry_scheduled` with `exc_type` `WorkerLostError`, and one WARNING from the process pool with the signal |
 | Out of retries, or any other exception | Message rejected without requeue → `dlx` → `dead_letter`; on `periodic`, which has no dead-letter exchange, it is dropped (ADR 0018) | `task.failed` at ERROR with stack trace (Celery `task_failure` signal) |
 
 PostgreSQL aborts a transaction with SQLSTATE `40P01` (`deadlock_detected`) or `40001`

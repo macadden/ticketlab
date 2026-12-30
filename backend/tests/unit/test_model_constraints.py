@@ -22,6 +22,8 @@ MAPPED_UNIQUES = {
 PARTIAL = {
     "uq_reservations_buyer_event_held": "status = 'HELD'",
     "uq_payments_reservation_pending": "status = 'PENDING'",
+    "ix_payments_recover_at": "status = 'PENDING'",
+    "ix_tickets_recover_at": "status = 'PENDING_PDF'",
 }
 MVP_TABLES = {
     "users",
@@ -58,7 +60,7 @@ def test_every_unique_constraint_has_its_pinned_name() -> None:
 
 
 @pytest.mark.parametrize(("name", "where"), sorted(PARTIAL.items()))
-def test_partial_unique_indexes_keep_their_condition(name: str, where: str) -> None:
+def test_partial_indexes_keep_their_condition(name: str, where: str) -> None:
     [index] = [i for t in Base.metadata.tables.values() for i in t.indexes if i.name == name]
     assert str(index.dialect_options["postgresql"]["where"]) == where
 
@@ -100,7 +102,9 @@ def test_lookup_indexes() -> None:
         "ix_reservations_status_expires_at": ("reservations", ("status", "expires_at")),
         "ix_reservations_event_id": ("reservations", ("event_id",)),
         "ix_payments_payment_fingerprint": ("payments", ("payment_fingerprint",)),
+        "ix_payments_recover_at": ("payments", ("recover_at",)),
         "ix_tickets_holder_id": ("tickets", ("holder_id",)),
+        "ix_tickets_recover_at": ("tickets", ("recover_at",)),
         "ix_event_staff_email_normalized": ("event_staff", ("email_normalized",)),
         "ix_outbox_events_unpublished": ("outbox_events", ("created_at",)),
     }
